@@ -1,0 +1,40 @@
+# Python cache
+
+**pycache**/
+app/**pycache**/
+app/api/**pycache**/
+app/core/**pycache**/
+app/services/**pycache**/
+app/utils/**pycache**/
+app/websocket/**pycache**/
+brain/**pycache**/
+
+# Virtual environment
+
+venv/
+
+# IDE
+
+.vscode/
+
+# Large model / binary files (VERY IMPORTANT)
+
+kokoro-v1.0.onnx
+voices-v1.0.bin
+
+# Vector DB / index
+
+faiss_index/
+
+# Images / assets
+
+\*.png
+
+# Optional docs (exclude if not needed in context)
+
+readme.md
+requirements.txt
+
+_.wav
+_.mp3
+\*.flac

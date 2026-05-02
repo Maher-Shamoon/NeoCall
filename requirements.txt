@@ -1,0 +1,199 @@
+# # requirements.txt
+
+# # =========================
+# # Environment & Utilities
+# # =========================
+# python-dotenv
+# ipython
+# ipykernel
+# requests
+# beautifulsoup4
+# pydub
+# sounddevice
+
+# # =========================
+# # LLM / RAG / LangChain ecosystem
+# # =========================
+# langchain
+# langchain-core
+# langchain-community
+# langchain-text-splitters
+# langchain-openai
+# langchain-groq
+# langchain-huggingface
+# langgraph
+
+# # =========================
+# # Vector search / embeddings
+# # =========================
+# faiss-cpu
+# sentence-transformers
+# transformers
+# torch
+# torchvision
+# torchaudio
+
+# # =========================
+# # PDF processing
+# # =========================
+# pypdf
+
+# # =========================
+# # ASR (speech-to-text)
+# # =========================
+# faster-whisper
+
+# # =========================
+# # TTS (text-to-speech)
+# # =========================
+# # Orpheus will run via Ollama CLI, no Python package needed
+# # pydub + sounddevice for streaming audio output
+
+# # =========================
+# # Text correction / fuzzy matching
+# # =========================
+# pyspellchecker
+# rapidfuzz
+
+# numpy 
+# scipy
+# ollama 
+# snac
+# soundfile
+# coqui-tts
+# fastapi 
+# uvicorn 
+# websockets 
+# twilio
+# webrtcvad
+# motor
+
+
+
+
+# # NeoCall AI — Python dependencies
+
+# # Web framework
+# fastapi
+# uvicorn
+# python-multipart
+
+# # Twilio
+# twilio
+
+# # Audio processing
+# numpy
+# webrtcvad
+
+# # ML / ASR
+# torch
+# faster-whisper
+
+# # TTS
+# TTS
+
+# # Environment
+# python-dotenv
+
+
+
+# python-multipart
+
+# # Database (optional — needed for real Postgres)
+# # sqlalchemy[asyncio]>=2.0.0
+# # asyncpg>=0.29.0
+
+
+
+
+# pymongo
+# dotenv
+
+# # if businesses use SQL Database
+# sqlalchemy
+# psycopg2-binary
+# pymysql
+
+
+# # pip install kokoro-onnx faster-whisper soundfile scipy
+# # Download Kokoro model files once:
+# # kokoro-v1.0.onnx and voices-v1.0.bin from:
+# # https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files
+# kokoro-onnx
+# faster-whisper
+# soundfile 
+# scipy
+
+
+# # git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git
+# # cd CosyVoice
+# # pip install -r requirements.txt
+# # python -c "from huggingface_hub import snapshot_download; snapshot_download('FunAudioLLM/CosyVoice2-0.5B', # local_dir='pretrained_models/CosyVoice2-0.5B')"
+
+
+
+
+
+# requirements.txt — NeoCall AI
+# Generated: April 2026
+
+# ── Web framework ─────────────────────────────────────────────────────────────
+fastapi
+uvicorn
+python-multipart
+
+# ── Twilio ────────────────────────────────────────────────────────────────────
+twilio
+
+# ── Database ──────────────────────────────────────────────────────────────────
+pymongo
+motor
+python-dotenv
+
+# ── LangChain / LLM / RAG ─────────────────────────────────────────────────────
+langchain
+langchain-core
+langchain-community
+langchain-text-splitters
+langchain-groq
+langchain-huggingface
+langgraph
+
+# ── Vector search / embeddings ────────────────────────────────────────────────
+faiss-cpu
+sentence-transformers
+transformers
+
+# ── ML / compute ─────────────────────────────────────────────────────────────
+torch
+numpy
+scipy
+
+# ── ASR ──────────────────────────────────────────────────────────────────────
+faster-whisper
+
+# ── TTS ──────────────────────────────────────────────────────────────────────
+kokoro-onnx
+soundfile
+pydub
+sounddevice
+
+# ── Audio processing ──────────────────────────────────────────────────────────
+webrtcvad
+requests
+
+# ── Optional: SQL company databases ──────────────────────────────────────────
+sqlalchemy
+psycopg2-binary
+pymysql
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+python-multipart
+
+
+# Removed: ipython, ipykernel, beautifulsoup4, pypdf, pyspellchecker, rapidfuzz, ollama, snac, langchain-openai, torchvision, torchaudio, coqui-tts (replaced by kokoro-onnx), TTS (same), websockets (fastapi handles this), dotenv (wrong package name — correct is python-dotenv).
+
+
+# conda install -y -c conda-forge pynini==2.1.5
+# pip install openai-whisper
+# pip install torchaudio

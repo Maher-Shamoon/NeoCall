@@ -1,0 +1,158 @@
+# NeoCall — MongoDB `calls` Collection Reference
+
+## Full Document Shape (after call ends)
+
+```json
+{
+  "call_sid": "CAab563479fa8b4201e77ea7e225be4f6c",
+  "stream_sid": "MZb1427dad003ebb9a67ff29e2fdb3a0bd",
+
+  "neocall_number": "+923001234567",
+  "caller_number": "+923339876543",
+
+  "started_at_iso": "2025-03-05T14:32:41.101Z",
+  "started_at": 1741186361.1,
+
+  "ended_at_iso": "2025-03-05T14:34:08.342Z",
+  "ended_at": 1741186448.3,
+  "duration_s": 87.2,
+
+  "call_status": "completed",
+  "resolution_status": "resolved",
+
+  "interrupt_count": 2,
+
+  "turns": [
+    {
+      "role": "user",
+      "text": "What are your hours?",
+      "ts": 1741186368.7,
+      "ts_iso": "2025-03-05T14:32:48.700Z"
+    },
+    {
+      "role": "assistant",
+      "text": "We operate 24/7.",
+      "ts": 1741186369.8,
+      "ts_iso": "2025-03-05T14:32:49.800Z"
+    },
+    {
+      "role": "user",
+      "text": "What are your pricing plans?",
+      "ts": 1741186387.9,
+      "ts_iso": "2025-03-05T14:33:07.900Z"
+    },
+    {
+      "role": "assistant",
+      "text": "We have three plans...",
+      "ts": 1741186388.4,
+      "ts_iso": "2025-03-05T14:33:08.400Z"
+    }
+  ],
+
+  "metrics": {
+    "asr_latency_avg": 0.312,
+    "llm_latency_avg": 0.845,
+    "tts_latency_avg": 0.521,
+    "total_turns": 4
+  }
+}
+```
+
+---
+
+## Field Reference
+
+| Field               | Type       | Description                                                                 |
+| ------------------- | ---------- | --------------------------------------------------------------------------- |
+| `call_sid`          | string     | Twilio call SID — unique per call                                           |
+| `stream_sid`        | string     | Twilio stream SID — use as primary key                                      |
+| `neocall_number`    | string     | The NeoCall number that was dialed → **links to `User.neoCallPhoneNumber`** |
+| `caller_number`     | string     | The inbound caller's phone number                                           |
+| `started_at_iso`    | ISO string | Human-readable start time (UTC)                                             |
+| `ended_at_iso`      | ISO string | Human-readable end time (UTC)                                               |
+| `duration_s`        | float      | Call duration in seconds                                                    |
+| `call_status`       | enum       | `"active"` \| `"completed"` \| `"dropped"`                                  |
+| `resolution_status` | enum       | `"resolved"` \| `"unresolved"` \| `"unknown"`                               |
+| `interrupt_count`   | int        | How many times caller interrupted the AI                                    |
+| `turns`             | array      | Full conversation transcript                                                |
+| `metrics`           | object     | ASR / LLM / TTS average latencies                                           |
+
+---
+
+## How Businesses Filter Their Own Calls
+
+`neocall_number` matches `User.neoCallPhoneNumber` in your User schema.
+
+### Next.js query (Mongoose):
+
+```javascript
+// Get all calls for business "Aero" whose number is +923001234567
+const calls = await Call.find({
+  neocall_number: user.neoCallPhoneNumber,
+}).sort({ started_at: -1 });
+```
+
+### FastAPI REST:
+
+```
+GET /api/calls/?neocall_number=+923001234567
+Header: x-api-key: your-secret-key
+```
+
+---
+
+## Resolution Status Logic
+
+| Scenario                             | `resolution_status` |
+| ------------------------------------ | ------------------- |
+| Call had ≥2 turns and ended normally | `"resolved"`        |
+| User said "hang up" / "goodbye"      | `"unresolved"`      |
+| Call dropped / error                 | `"unresolved"`      |
+| Only 1 turn or less                  | `"unresolved"`      |
+
+---
+
+## Mongoose Model for Next.js
+
+```javascript
+// models/Call.js
+const TurnSchema = new Schema(
+  {
+    role: { type: String, enum: ["user", "assistant"] },
+    text: String,
+    ts: Number,
+    ts_iso: String,
+  },
+  { _id: false },
+);
+
+const CallSchema = new Schema(
+  {
+    call_sid: String,
+    stream_sid: { type: String, unique: true, index: true },
+    neocall_number: { type: String, index: true }, // ← filter by this
+    caller_number: String,
+    started_at_iso: String,
+    started_at: Number,
+    ended_at_iso: String,
+    ended_at: Number,
+    duration_s: Number,
+    call_status: { type: String, enum: ["active", "completed", "dropped"] },
+    resolution_status: {
+      type: String,
+      enum: ["resolved", "unresolved", "unknown"],
+    },
+    interrupt_count: Number,
+    turns: [TurnSchema],
+    metrics: {
+      asr_latency_avg: Number,
+      llm_latency_avg: Number,
+      tts_latency_avg: Number,
+      total_turns: Number,
+    },
+  },
+  { collection: "calls", timestamps: false },
+);
+
+export default mongoose.models.Call || mongoose.model("Call", CallSchema);
+```
