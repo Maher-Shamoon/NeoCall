@@ -1,40 +1,117 @@
+# =========================
+
 # Python cache
 
+# =========================
+
 **pycache**/
-app/**pycache**/
-app/api/**pycache**/
-app/core/**pycache**/
-app/services/**pycache**/
-app/utils/**pycache**/
-app/websocket/**pycache**/
-brain/**pycache**/
+\*.pyc
+
+# =========================
 
 # Virtual environment
 
+# =========================
+
 venv/
 
-# IDE
+# =========================
+
+# IDE / Editor files
+
+# =========================
 
 .vscode/
+.idea/
 
-# Large model / binary files (VERY IMPORTANT)
+# =========================
 
-kokoro-v1.0.onnx
-voices-v1.0.bin
+# Node / JS (safety for AI projects)
 
-# Vector DB / index
+# =========================
 
-faiss_index/
+node_modules/
 
-# Images / assets
+# =========================
 
-\*.png
+# Large model / binary files
 
-# Optional docs (exclude if not needed in context)
+# =========================
 
-readme.md
-requirements.txt
+_.onnx
+_.bin
+_.pt
+_.pth
+
+# =========================
+
+# Vector database / embeddings
+
+# =========================
+
+faiss*index/
+*.faiss
+\_.index
+\*.pkl
+
+# =========================
+
+# Audio / media files
+
+# =========================
 
 _.wav
 _.mp3
-\*.flac
+_.ogg
+_.flac
+
+# =========================
+
+# Images / assets
+
+# =========================
+
+\*.png
+
+# =========================
+
+# Build / cache / logs
+
+# =========================
+
+dist/
+build/
+.next/
+out/
+.cache/
+.tmp/
+logs/
+\*.log
+
+# =========================
+
+# Data files
+
+# =========================
+
+_.csv
+_.jsonl
+\*.parquet
+
+# =========================
+
+# Documentation (optional)
+
+# =========================
+
+readme.md
+requirements.txt
+requirements_full.txt
+
+# =========================
+
+# Claude internal files
+
+# =========================
+
+.claude/
