@@ -45,6 +45,16 @@ class MongoDB:
         call_type:      str = "inbound",   # inbound by default
     ) -> dict:
         now_iso = _now_iso()
+
+        # For inbound:  business is receiver, customer is caller
+        # For outbound: business is caller,   customer is receiver
+        if call_type == "outbound":
+            actual_caller   = neocall_number   # business initiated the call
+            actual_receiver = caller_number    # contact picked up
+        else:
+            actual_caller   = caller_number    # customer called in
+            actual_receiver = neocall_number   # business number received it
+
         doc = {
             # ── Identity ───────────────────────────────────────────────────
             "callId":            stream_sid,
@@ -52,9 +62,9 @@ class MongoDB:
             "stream_sid":        stream_sid,
 
             # ── Participants ───────────────────────────────────────────────
-            "neocall_number":    neocall_number,   # business number (receiver)
-            "caller_number":     caller_number,    # customer number (caller)
-            "receiver_number":   neocall_number,   # explicit alias for clarity
+            "neocall_number":    neocall_number,   # always the business number
+            "caller_number":     actual_caller,    # who initiated the call
+            "receiver_number":   actual_receiver,  # who received the call
 
             # ── Call classification ────────────────────────────────────────
             "call_type":         call_type,        # "inbound" | "outbound"

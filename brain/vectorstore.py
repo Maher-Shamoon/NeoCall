@@ -64,9 +64,11 @@ _phone_map: dict[str, str]           = {}  # { twilio_number: user_id_str }
 def _get_db():
     global _mongo_client, _db
     if _db is None:
+        import time
+        t0 = time.monotonic()
         _mongo_client = MongoClient(os.getenv("MONGODB_URI"))
         _db           = _mongo_client[DB_NAME]
-        print("✅ MongoDB connected")
+        print(f"[ OK ]  DB  | vectorstore MongoDB connected ({time.monotonic()-t0:.2f}s)")
     return _db
 
 
@@ -74,13 +76,14 @@ def _get_db():
 def _get_embedder() -> HuggingFaceEmbeddings:
     global _embedder
     if _embedder is None:
-        print(f"🔄 Loading {EMBEDDING_MODEL}...")
+        import time
+        t0 = time.monotonic()
         _embedder = HuggingFaceEmbeddings(
             model_name=EMBEDDING_MODEL,
             model_kwargs={"device": _get_device()},
             encode_kwargs={"normalize_embeddings": True}
         )
-        print("✅ Embedding model ready")
+        print(f"[ OK ]  EMB | {EMBEDDING_MODEL} loaded ({time.monotonic()-t0:.2f}s)")
     return _embedder
 
 
@@ -123,7 +126,12 @@ def _fetch_text(url: str) -> str:
 
 
 def _md5(text: str) -> str:
-    return hashlib.md5(text.encode()).hexdigest()
+    # Bind the embedding model name into the hash. When the model changes
+    # (e.g. e5-small-v2 → multilingual-e5-small), every cached index is
+    # invalidated automatically — vectors from a different encoder must
+    # never be reused against a new query encoder.
+    keyed = f"{EMBEDDING_MODEL}::{text}"
+    return hashlib.md5(keyed.encode()).hexdigest()
 
 
 # ── Core: build FAISS index from a URL ────────────────────────────────────────
@@ -136,13 +144,13 @@ def _build_index_from_url(user_id: str, file_url: str,
     Thread-safe: swaps index atomically under lock.
     """
     if not file_url:
-        print(f"⚠️  No URL for {original_name}")
+        print(f"[KB]   [WARN] No URL for {original_name}")
         return False
 
     try:
         text = _fetch_text(file_url)
     except Exception as e:
-        print(f"❌ Failed to fetch {original_name}: {e}")
+        print(f"[KB]   [ERR]  Failed to fetch {original_name}: {e}")
         return False
 
     content_md5 = _md5(text)
@@ -150,16 +158,20 @@ def _build_index_from_url(user_id: str, file_url: str,
     with _lock:
         existing = _indexes.get(user_id)
         if not force and existing and existing.content_md5 == content_md5:
-            print(f"✅ Unchanged: {original_name} — skipping rebuild")
-            return False
+            return False   # unchanged — skip silently (fires every POLL_INTERVAL)
 
-    print(f"🔄 Building FAISS index → {original_name} ({len(text)} chars)")
+    is_update = existing is not None
+    label     = "KNOWLEDGE BASE UPDATED" if is_update else "KNOWLEDGE BASE LOADED"
+    print(f"\n╔{'═' * 58}╗\n║  {label:<56}  ║\n╚{'═' * 58}╝")
+    print(f"[KB]   File   : {original_name}")
+    print(f"[KB]   Size   : {len(text):,} chars")
 
     chunks   = _chunk(text)
     if not chunks:
-        print(f"⚠️  No chunks produced for {original_name}")
+        print(f"[KB]   [WARN] No chunks produced for {original_name}")
         return False
 
+    t0       = time.monotonic()
     embedder = _get_embedder()
     passages = [f"passage: {c}" for c in chunks]
     vecs     = np.array(embedder.embed_documents(passages), dtype=np.float32)
@@ -176,7 +188,8 @@ def _build_index_from_url(user_id: str, file_url: str,
             content_md5=content_md5
         )
 
-    print(f"✅ {len(chunks)} chunks indexed → {original_name}")
+    print(f"[KB]   Chunks : {len(chunks)}  |  Indexed in {time.monotonic()-t0:.2f}s")
+    print("─" * 60)
     return True
 
 
@@ -216,7 +229,7 @@ def retrieve_context(query: str, user_id: str) -> str:
         biz = _indexes.get(user_id)
 
     if not biz:
-        print(f"⚠️  No index for userId: {user_id}")
+        print(f"[RAG]  [WARN] No index for userId: {user_id}")
         return ""
 
     embedder  = _get_embedder()
@@ -233,10 +246,10 @@ def retrieve_context(query: str, user_id: str) -> str:
             results.append(biz.chunks[idx])
 
     if not results:
-        print(f"⚠️  No chunks above threshold (best: {scores[0][0]:.3f})")
+        print(f"[RAG]  No match (best score: {scores[0][0]:.3f})")
         return ""
 
-    print(f"📚 {len(results)} chunks retrieved (best score: {scores[0][0]:.3f})")
+    print(f"[RAG]  {len(results)} chunks retrieved (best: {scores[0][0]:.3f})")
     return "\n\n---\n\n".join(results)
 
 
@@ -266,14 +279,14 @@ def resolve_user_id(twilio_to_number: str) -> str | None:
             break
 
     if not matched_user:
-        print(f"⚠️  No business for number: {twilio_to_number}")
+        print(f"[KB]   [WARN] No business registered for {twilio_to_number}")
         return None
 
     user_id = str(matched_user["_id"])
     _phone_map[normalized] = user_id
     # Also cache the language so twilio_stream can use it
     _phone_map[f"{normalized}:lang"] = matched_user.get("preferredLanguage", "en") or "en"
-    print(f"📋 {twilio_to_number} → {matched_user.get('businessName', user_id)}")
+    print(f"[KB]   {twilio_to_number} → {matched_user.get('businessName', user_id)}")
 
     with _lock:
         already_loaded = user_id in _indexes
@@ -284,19 +297,35 @@ def resolve_user_id(twilio_to_number: str) -> str | None:
 
 
 # ── Background poller ──────────────────────────────────────────────────────────
+_stop_poll = threading.Event()   # set during shutdown to kill the poll loop
+
+
 def _poll():
     """Every POLL_INTERVAL seconds, check all loaded businesses for file changes."""
-    while True:
-        time.sleep(POLL_INTERVAL)
+    # Sleep in 1-second ticks so the thread responds to _stop_poll quickly
+    # instead of blocking for the full POLL_INTERVAL on shutdown.
+    elapsed = 0
+    while not _stop_poll.is_set():
+        time.sleep(1)
+        elapsed += 1
+        if elapsed < POLL_INTERVAL:
+            continue
+        elapsed = 0
         with _lock:
             user_ids = list(_indexes.keys())
         for uid in user_ids:
+            if _stop_poll.is_set():
+                return
             try:
-                rebuilt = _build_index(uid)
-                if rebuilt:
-                    print(f"🔁 Index refreshed for userId {uid}")
+                _build_index(uid)
+                # Unchanged case is silent — _build_index_from_url logs on rebuild.
             except Exception as e:
-                print(f"❌ Poll error for {uid}: {e}")
+                print(f"[KB]   [ERR]  Poll error for {uid}: {e}")
+
+
+def stop_poller():
+    """Signal the background poll thread to exit. Call from lifespan shutdown."""
+    _stop_poll.set()
 
 
 # ── Startup ────────────────────────────────────────────────────────────────────
@@ -320,7 +349,7 @@ def warmup():
         {"_id": 1, "neoCallPhoneNumber": 1, "businessName": 1}
     ))
 
-    print(f"🔄 Preloading indexes for {len(users)} businesses...")
+    print(f"[KB]   Preloading indexes for {len(users)} business(es)...")
 
     for user in users:
         user_id = str(user["_id"])
@@ -336,6 +365,5 @@ def warmup():
     t = threading.Thread(target=_poll, daemon=True)
     t.start()
 
-    print(f"🚀 Vectorstore ready. "
-          f"{len(_indexes)} business indexes loaded. "
-          f"Poller running every {POLL_INTERVAL}s.")
+    print(f"[ OK ]  KB  | {len(_indexes)} business index(es) loaded. "
+          f"Poller every {POLL_INTERVAL}s.")

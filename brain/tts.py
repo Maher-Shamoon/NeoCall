@@ -1,0 +1,343 @@
+# brain/tts.py
+"""
+TTS: ElevenLabs streaming API (elevenlabs v2+)
+- Streams PCM audio as it arrives
+- ElevenLabs client reused per voice_id (no re-init per call)
+- Voice cloning via IVC: cached in-memory per user_id
+- Output: 320-byte PCM16 frames @ 8 kHz for Twilio
+"""
+
+import logging
+import os
+import queue
+import re
+import threading
+from typing import Generator, Optional
+
+import numpy as np
+
+log = logging.getLogger("neocall.tts")
+
+TWILIO_SR          = 8_000
+TWILIO_FRAME_BYTES = 320          # 160 samples × 2 bytes = 20 ms @ 8 kHz PCM16
+ELEVENLABS_SR      = 8_000        # pcm_8000 — already at Twilio rate, no resample needed
+
+_STREAM_DONE = object()           # producer sentinel
+
+
+def _env(key: str, default: str = "") -> str:
+    return os.getenv(key, default).split("#")[0].strip()
+
+
+# ── ElevenLabs client cache — one client per API key, reused across all calls ──
+# Re-creating ElevenLabs() per call wastes ~15-30ms rebuilding the httpx session.
+_el_client = None
+_el_client_lock = threading.Lock()
+
+
+def _get_el_client():
+    global _el_client
+    if _el_client is not None:
+        return _el_client
+    with _el_client_lock:
+        if _el_client is not None:
+            return _el_client
+        from elevenlabs.client import ElevenLabs
+        api_key = _env("ELEVENLABS_API_KEY")
+        if not api_key:
+            raise RuntimeError("ELEVENLABS_API_KEY not set")
+        _el_client = ElevenLabs(api_key=api_key)
+    return _el_client
+
+
+# ── Voice selection ────────────────────────────────────────────────────────────
+
+def _get_default_voice_id() -> str:
+    return _env("ELEVENLABS_DEFAULT_VOICE_ID", "cgSgspJ2msm6clMCkdW9")
+
+
+def _get_voice_for_language(language: str) -> str:
+    lang_key = (language or "en").strip().lower().split("-")[0]
+    override = _env(f"ELEVENLABS_VOICE_{lang_key.upper()}")
+    return override if override else _get_default_voice_id()
+
+
+# ── Voice clone cache (IVC) ────────────────────────────────────────────────────
+
+_voice_clone_cache: dict[str, str] = {}
+_clone_lock = threading.Lock()
+
+
+def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
+    """Return cached IVC voice_id or create one from audio_url. Thread-safe."""
+    if not user_id or not audio_url:
+        return None
+    if user_id in _voice_clone_cache:
+        return _voice_clone_cache[user_id]
+
+    with _clone_lock:
+        if user_id in _voice_clone_cache:
+            return _voice_clone_cache[user_id]
+
+        api_key = _env("ELEVENLABS_API_KEY")
+        if not api_key:
+            log.warning("ELEVENLABS_API_KEY not set — cannot clone voice")
+            return None
+
+        try:
+            import requests as _req
+
+            print(f"[LOAD]  TTS | Cloning voice for user {user_id[:8]}...")
+            r = _req.get(audio_url, timeout=30)
+            r.raise_for_status()
+            audio_bytes  = r.content
+            content_type = r.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
+            url_lower    = audio_url.lower()
+
+            # ElevenLabs IVC accepted formats → use the best quality option available.
+            # Recommended: MP3 (≥128kbps) or WAV (44.1kHz mono/stereo, ≥30s, ≤300s).
+            # Supported: mp3, wav, ogg, flac, m4a, webm.
+            # Avoid: mp4 (video container — ElevenLabs rejects it), opus (use ogg).
+            if url_lower.endswith(".wav") or "wav" in content_type:
+                ext, mime = "wav", "audio/wav"
+            elif url_lower.endswith(".flac") or "flac" in content_type:
+                ext, mime = "flac", "audio/flac"
+            elif url_lower.endswith(".ogg") or "ogg" in content_type:
+                ext, mime = "ogg", "audio/ogg"
+            elif url_lower.endswith(".m4a") or "m4a" in content_type or "mp4" in content_type:
+                ext, mime = "m4a", "audio/mp4"
+            elif url_lower.endswith(".webm") or "webm" in content_type:
+                ext, mime = "webm", "audio/webm"
+            else:
+                ext, mime = "mp3", "audio/mpeg"  # default — most common
+
+            client   = _get_el_client()
+            response = client.voices.ivc.create(
+                name=f"neocall_{user_id}",
+                files=[(f"sample.{ext}", audio_bytes, mime)],
+                description=f"NeoCall cloned voice for user {user_id}",
+            )
+
+            voice_id = response.voice_id
+            _voice_clone_cache[user_id] = voice_id
+            print(f"[ OK ]  TTS | Voice cloned: user {user_id[:8]} → {voice_id}")
+            return voice_id
+
+        except Exception as e:
+            log.error("Voice clone failed for user %s: %s", user_id, e)
+            print(f"[WARN]  TTS | Voice clone failed ({e}) — using default voice")
+            return None
+
+
+# ── Audio helpers ──────────────────────────────────────────────────────────────
+
+def _normalize(audio: np.ndarray) -> np.ndarray:
+    peak = np.max(np.abs(audio))
+    return audio / peak if peak > 1e-6 else audio
+
+
+def _pcm_bytes_to_twilio_frames(raw_pcm: bytes) -> Generator[bytes, None, None]:
+    """Convert raw PCM16-LE bytes at 8 kHz → 320-byte Twilio frames."""
+    if not raw_pcm:
+        return
+
+    arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if arr.size == 0:
+        return
+
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    arr = _normalize(arr)
+    pcm = (arr * 32767).clip(-32767, 32767).astype(np.int16).tobytes()
+
+    n_complete = (len(pcm) // TWILIO_FRAME_BYTES) * TWILIO_FRAME_BYTES
+    for i in range(0, n_complete, TWILIO_FRAME_BYTES):
+        yield pcm[i:i + TWILIO_FRAME_BYTES]
+
+    tail = pcm[n_complete:]
+    if tail:
+        yield tail + b"\x00" * (TWILIO_FRAME_BYTES - len(tail))
+
+
+# ── Sentence splitter ──────────────────────────────────────────────────────────
+
+def _split_sentences(text: str) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+    parts = re.split(r'(?<=[.!?;])\s+', text)
+    sentences: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if sentences and len(sentences[-1].split()) < 4:
+            sentences[-1] += " " + part
+        else:
+            sentences.append(part)
+    return sentences or [text]
+
+
+# ── ElevenLabs synthesis ───────────────────────────────────────────────────────
+
+def _synth_sentence_stream(
+    sentence: str,
+    voice_id: str,
+    stop_event: threading.Event,
+) -> Generator[bytes, None, None]:
+    """Stream one sentence via ElevenLabs → raw PCM16 bytes at 8 kHz."""
+    client = _get_el_client()
+
+    audio_stream = client.text_to_speech.stream(
+        voice_id=voice_id,
+        text=sentence,
+        model_id="eleven_turbo_v2_5",
+        output_format="pcm_8000",
+    )
+
+    for chunk in audio_stream:
+        if stop_event.is_set():
+            return
+        if chunk:
+            yield chunk
+
+
+# ── Public class ───────────────────────────────────────────────────────────────
+
+class TTS:
+    """
+    Low-latency streaming TTS for Twilio using ElevenLabs.
+
+    Interface:
+      stream_8k_pcm(text, language, user_id, audio_url) → Generator[bytes]
+      generate_8k_pcm(text, language, user_id, audio_url) → bytes
+      say(text, language, user_id, audio_url) → None
+
+    Architecture: producer thread → bounded queue → consumer generator.
+    Multiple concurrent calls each get their own producer thread + queue —
+    fully isolated, no shared mutable state between calls.
+    Barge-in (stop_event) lets the producer exit without draining the queue.
+    """
+
+    def __init__(self, model_name: str = "", speaker: str = ""):
+        # Pre-warm shared client — zero init overhead on first real call
+        if _env("ELEVENLABS_API_KEY"):
+            try:
+                _get_el_client()
+            except Exception as e:
+                log.warning("TTS pre-warm failed: %s", e)
+
+    def stream_8k_pcm(
+        self,
+        text:      str,
+        language:  str = "en",
+        user_id:   str = "",
+        audio_url: str = "",
+    ) -> Generator[bytes, None, None]:
+        """
+        Yield 320-byte PCM16 frames at 8 kHz.
+
+        Voice priority:
+          1. Cloned voice (audio_url set) — cached after first clone
+          2. ELEVENLABS_VOICE_<LANG> env override
+          3. ELEVENLABS_DEFAULT_VOICE_ID global default
+        """
+        if not text or not text.strip():
+            return
+
+        # Resolve voice
+        voice_id = None
+        if audio_url and user_id:
+            try:
+                voice_id = _get_or_create_cloned_voice(user_id, audio_url)
+            except Exception as e:
+                log.warning("Voice clone lookup error: %s — using default", e)
+        if not voice_id:
+            voice_id = _get_voice_for_language(language)
+
+        sentences  = _split_sentences(text)
+        # Queue sized to buffer ~4 seconds of audio ahead of playback
+        frame_q    = queue.Queue(maxsize=200)
+        stop_event = threading.Event()
+
+        def _producer():
+            try:
+                for sentence in sentences:
+                    if stop_event.is_set():
+                        break
+                    if not sentence.strip():
+                        continue
+
+                    # Accumulate full sentence PCM before framing so partial
+                    # ElevenLabs chunks don't produce a click artifact at frame boundary.
+                    raw_pcm = bytearray()
+                    try:
+                        for chunk in _synth_sentence_stream(sentence, voice_id, stop_event):
+                            if stop_event.is_set():
+                                return
+                            raw_pcm.extend(chunk)
+                    except Exception as e:
+                        log.error("ElevenLabs stream error: %s", e)
+                        continue
+
+                    if stop_event.is_set():
+                        return
+
+                    for frame in _pcm_bytes_to_twilio_frames(bytes(raw_pcm)):
+                        if stop_event.is_set():
+                            return
+                        try:
+                            frame_q.put(frame, timeout=0.1)
+                        except queue.Full:
+                            if stop_event.is_set():
+                                return
+
+            except Exception as e:
+                log.error("TTS producer error: %s", e)
+            finally:
+                if not stop_event.is_set():
+                    try:
+                        frame_q.put_nowait(_STREAM_DONE)
+                    except queue.Full:
+                        pass
+
+        t = threading.Thread(target=_producer, daemon=True)
+        t.start()
+
+        try:
+            while True:
+                try:
+                    frame = frame_q.get(timeout=15.0)
+                except queue.Empty:
+                    log.warning("TTS queue timeout — ElevenLabs stalled or no audio")
+                    break
+                if frame is _STREAM_DONE:
+                    break
+                yield frame
+        finally:
+            stop_event.set()
+            t.join(timeout=2.0)
+
+    def generate_8k_pcm(
+        self,
+        text:      str,
+        language:  str = "en",
+        user_id:   str = "",
+        audio_url: str = "",
+    ) -> bytes:
+        if not text or not text.strip():
+            return b""
+        return b"".join(self.stream_8k_pcm(text, language, user_id, audio_url))
+
+    def say(
+        self,
+        text:      str,
+        language:  str = "en",
+        user_id:   str = "",
+        audio_url: str = "",
+    ) -> None:
+        """Local mic playback for testing."""
+        import sounddevice as sd
+        pcm   = self.generate_8k_pcm(text, language, user_id, audio_url)
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        sd.play(audio, samplerate=TWILIO_SR)
+        sd.wait()

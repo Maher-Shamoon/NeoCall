@@ -8,11 +8,41 @@ MongoDB Atlas UI URLs are explicitly rejected with a clear message.
 import json
 import os
 import re
+import time
+import threading
 from typing import Optional
 
 from bson import ObjectId
 from pymongo import MongoClient
 from brain.config import LLM_MODEL, LLM_TEMPERATURE
+
+
+# ── Caches (per-process, TTL-based) ───────────────────────────────────────────
+# Avoid hitting MongoDB Atlas on every turn for slow-changing config.
+_DB_URL_TTL        = float(os.getenv("DB_URL_CACHE_TTL", "60"))   # seconds
+_SCHEMA_HINT_TTL   = float(os.getenv("DB_SCHEMA_CACHE_TTL", "300"))  # seconds
+_db_url_cache:      dict[str, tuple[float, Optional[str]]] = {}
+_schema_hint_cache: dict[str, tuple[float, str]]            = {}
+_cache_lock = threading.Lock()
+
+
+# Reuse a single ChatGroq client per (model, temperature) — avoids httpx +
+# auth re-init on every DB query. Saves ~10-30ms per LLM call.
+_LLM_CACHE: dict = {}
+_LLM_LOCK = threading.Lock()
+
+
+def _get_llm(temperature: float = 0):
+    from langchain_groq import ChatGroq
+    key = (LLM_MODEL, float(temperature))
+    inst = _LLM_CACHE.get(key)
+    if inst is None:
+        with _LLM_LOCK:
+            inst = _LLM_CACHE.get(key)
+            if inst is None:
+                inst = ChatGroq(model=LLM_MODEL, temperature=temperature)
+                _LLM_CACHE[key] = inst
+    return inst
 
 
 # ── URL validation & type detection ───────────────────────────────────────────
@@ -66,7 +96,6 @@ def _resolve_mongo_db(client):
 def _query_mongodb(db_url: str, user_question: str) -> str:
     from langchain_core.output_parsers import StrOutputParser
     from langchain_core.prompts import ChatPromptTemplate
-    from langchain_groq import ChatGroq
 
     client = None
     try:
@@ -80,8 +109,7 @@ def _query_mongodb(db_url: str, user_question: str) -> str:
         if not collections:
             return "DATABASE_EMPTY"
 
-        # llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
-        llm = ChatGroq(model=LLM_MODEL,temperature=0)# override env
+        llm = _get_llm(0)
 
         prompt = ChatPromptTemplate.from_template("""
 You are a MongoDB query generator.
@@ -92,8 +120,14 @@ Respond ONLY with valid JSON (no markdown, no explanation):
 {{"collection": "name", "filter": {{}}, "projection": {{}}, "limit": 5}}
 
 Rules:
-- Pick the most relevant collection
-- Build a specific filter from keywords in the question
+- The customer question may be in ANY language (English, Urdu, Hindi, French,
+  Spanish, etc.) and may use a non-Latin script. Translate it semantically into
+  English keywords / IDs before matching against the collection schema.
+- Collection names and field names are ALWAYS in English — use them as-is.
+- Numeric IDs (order numbers, phone numbers, etc.) appear verbatim in any
+  script; preserve digits exactly as the customer said them.
+- Pick the most relevant collection.
+- Build a specific filter from keywords / IDs in the question.
 - If no relevant collection exists, use: {{"collection": "none"}}
 """)
 
@@ -146,7 +180,6 @@ def _query_sql(db_url: str, user_question: str) -> str:
 
         from langchain_core.output_parsers import StrOutputParser
         from langchain_core.prompts import ChatPromptTemplate
-        from langchain_groq import ChatGroq
 
         engine     = sqlalchemy.create_engine(db_url, connect_args={"connect_timeout": 5})
         inspector  = inspect(engine)
@@ -163,13 +196,16 @@ def _query_sql(db_url: str, user_question: str) -> str:
             except Exception:
                 schema_info.append(table)
 
-        llm = ChatGroq(model=LLM_MODEL, temperature=0)
+        llm = _get_llm(0)
 
         prompt = ChatPromptTemplate.from_template("""
 SQL query generator. Schema: {schema}
 Question: {question}
-Rules: SELECT only, LIMIT 5, respond with SQL only, no markdown.
-If irrelevant: SELECT NULL
+Rules:
+- Question may be in any language / script — translate semantically to match
+  the English column names above. Numeric IDs are kept verbatim.
+- SELECT only, LIMIT 5, respond with SQL only, no markdown.
+- If irrelevant: SELECT NULL
 """)
 
         sql = (prompt | llm | StrOutputParser()).invoke({
@@ -200,23 +236,41 @@ If irrelevant: SELECT NULL
 # ── Public API ─────────────────────────────────────────────────────────────────
 
 def get_company_db_url(user_id: str) -> Optional[str]:
-    """Fetch companyDatabaseUrl from users collection. Returns None if unusable."""
+    """Fetch companyDatabaseUrl from aiconfigs collection. Returns None if unusable.
+
+    Cached per user_id with a short TTL — called twice per turn so caching
+    saves a Mongo round-trip.
+    """
+    if not user_id:
+        return None
+
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _db_url_cache.get(user_id)
+        if cached and (now - cached[0]) < _DB_URL_TTL:
+            return cached[1]
+
     from brain.vectorstore import _get_db
     try:
-        db   = _get_db()
-        user = db["users"].find_one(
-            {"_id": ObjectId(user_id)},
+        db  = _get_db()
+        doc = db["aiconfigs"].find_one(
+            {"userId": ObjectId(user_id)},
             {"companyDatabaseUrl": 1}
         )
-        url = (user or {}).get("companyDatabaseUrl", "") or ""
+        url = (doc or {}).get("companyDatabaseUrl", "") or ""
         url = url.strip()
         if not url:
-            return None
-        if _is_atlas_ui_url(url):
+            result: Optional[str] = None
+        elif _is_atlas_ui_url(url):
             print(f"⚠️  companyDatabaseUrl is a MongoDB Atlas UI URL, not a connection string. "
                   f"Business must provide: mongodb+srv://user:pass@cluster.mongodb.net/dbname")
-            return None
-        return url
+            result = None
+        else:
+            result = url
+
+        with _cache_lock:
+            _db_url_cache[user_id] = (now, result)
+        return result
     except Exception as e:
         print(f"⚠️  Could not fetch companyDatabaseUrl: {e}")
         return None
@@ -263,10 +317,24 @@ def get_db_schema_hint(db_url: str) -> str:
     """
     Returns a brief schema hint so the agent knows what fields to ask
     the customer to provide for validation (e.g. order_id, name, email).
-    Called once when a DB lookup is first needed.
+
+    Cached per db_url — schema rarely changes, but this was called on every
+    DB-lookup turn and required several Mongo round-trips (list_collection_names
+    + find_one per collection). Caching cuts ~100-300ms off each such turn.
     """
+    if not db_url:
+        return ""
+
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _schema_hint_cache.get(db_url)
+        if cached and (now - cached[0]) < _SCHEMA_HINT_TTL:
+            return cached[1]
+
     db_type = _detect_db_type(db_url)
     if db_type != "mongodb":
+        with _cache_lock:
+            _schema_hint_cache[db_url] = (now, "")
         return ""
 
     client = None
@@ -274,16 +342,19 @@ def get_db_schema_hint(db_url: str) -> str:
         client = MongoClient(db_url, serverSelectionTimeoutMS=3000)
         db     = _resolve_mongo_db(client)
         if db is None:
-            return ""
+            result = ""
+        else:
+            schema_hint = []
+            for col_name in db.list_collection_names()[:5]:
+                sample = db[col_name].find_one()
+                if sample:
+                    fields = [k for k in sample.keys() if k != "_id"][:8]
+                    schema_hint.append(f"{col_name}: {', '.join(fields)}")
+            result = "\n".join(schema_hint)
 
-        schema_hint = []
-        for col_name in db.list_collection_names()[:5]:
-            sample = db[col_name].find_one()
-            if sample:
-                fields = [k for k in sample.keys() if k != "_id"][:8]
-                schema_hint.append(f"{col_name}: {', '.join(fields)}")
-
-        return "\n".join(schema_hint)
+        with _cache_lock:
+            _schema_hint_cache[db_url] = (now, result)
+        return result
 
     except Exception:
         return ""

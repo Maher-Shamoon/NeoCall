@@ -123,14 +123,14 @@ def fetch_and_validate_csv(storage_url: str) -> tuple[list[dict], list[dict]]:
     resp.raise_for_status()
     raw_text = resp.content.decode("utf-8-sig")
     delim    = _detect_delimiter(raw_text)
-    print(f"📄 CSV delimiter: {repr(delim)}")
+    print(f"[CAMP] CSV delimiter: {repr(delim)}")
 
     reader = csv.DictReader(io.StringIO(raw_text), delimiter=delim)
     if not reader.fieldnames:
         raise ValueError("CSV empty or no headers")
 
     norm_fields = [_normalize_col(f) for f in reader.fieldnames]
-    print(f"📄 Columns: {norm_fields}")
+    print(f"[CAMP] Columns: {norm_fields}")
 
     phone_aliases = {
         "phone_number", "phone", "mobile", "mobile_number",
@@ -208,12 +208,12 @@ def fetch_and_validate_csv(storage_url: str) -> tuple[list[dict], list[dict]]:
             base["status"] = "failed"
             base["failure_reason"] = " | ".join(errors)
             failed.append(base)
-            print(f"⚠️  Row {contact_id} invalid: {errors}")
+            print(f"[CAMP] [WARN] Row {contact_id} invalid: {errors}")
         else:
             base["status"] = "scheduled"
             valid.append(base)
 
-    print(f"✅ CSV: {len(valid)} valid, {len(failed)} pre-failed")
+    print(f"[CAMP] CSV parsed: {len(valid)} valid, {len(failed)} pre-failed")
     return valid, failed
 
 
@@ -238,7 +238,14 @@ def create_campaign_doc(file_id: str, user_id: str, business_number: str,
     }
     result = db[CAMPAIGNS_COL].insert_one(doc)
     cid    = str(result.inserted_id)
-    print(f"📋 Campaign created: {cid} | {len(valid)} valid | {len(failed)} pre-failed")
+    width = 60
+    label = f"CAMPAIGN STARTED — {cid[:16]}..."
+    inner = f"  {label}  "
+    side  = "═" * max(0, (width - len(inner)) // 2)
+    print(f"\n╔{'═' * (width - 2)}╗\n║{side}{inner}{side}║\n╚{'═' * (width - 2)}╝")
+    print(f"[CAMP] ID      : {cid}")
+    print(f"[CAMP] Contacts: {len(valid)} valid, {len(failed)} pre-failed")
+    print("─" * width)
     return cid
 
 
@@ -268,8 +275,8 @@ def recalculate_counts(campaign_id: str):
     in_prog   = sum(1 for c in contacts if c["status"] == "in_progress")
     completed = sum(1 for c in contacts if c["status"] == "completed")
     failed    = sum(1 for c in contacts if c["status"] == "failed")
-    done      = completed + failed
-    progress  = round((done / total) * 100) if total > 0 else 0
+    # progress = connected (completed) calls only, not failed attempts
+    progress  = round((completed / total) * 100) if total > 0 else 0
 
     db[CAMPAIGNS_COL].update_one(
         {"_id": ObjectId(campaign_id)},
@@ -317,7 +324,7 @@ def finalize_campaign(campaign_id: str, campaign_file_id: str, stopped: bool = F
             }},
             array_filters=[{"elem.status": {"$in": ["scheduled", "in_progress"]}}]
         )
-        print(f"🛑 Marked remaining contacts as failed (campaign_stopped)")
+        print(f"[CAMP] Marked remaining contacts failed (campaign_stopped)")
 
     db[CAMPAIGNS_COL].update_one(
         {"_id": ObjectId(campaign_id)},
@@ -333,7 +340,13 @@ def finalize_campaign(campaign_id: str, campaign_file_id: str, stopped: bool = F
         {"_id": ObjectId(campaign_file_id)},
         {"$set": {"campaignStatus": "inactive"}}
     )
-    print(f"{'🛑 Stopped' if stopped else '✅ Completed'}: campaign {campaign_id}")
+    width  = 60
+    status_label = "STOPPED" if stopped else "COMPLETED"
+    label  = f"CAMPAIGN {status_label} — {campaign_id[:20]}"
+    inner  = f"  {label}  "
+    pad    = "═" * max(0, (width - len(inner)) // 2)
+    print(f"\n╔{'═' * (width - 2)}╗\n║{pad}{inner}{pad}║\n╚{'═' * (width - 2)}╝")
+    print("─" * width)
 
 
 def check_and_finalize(campaign_id: str, campaign_file_id: str):
@@ -410,8 +423,8 @@ async def _call_with_retry(contact: dict, business_number: str,
         # Wait before retry (first attempt: no wait)
         if attempts > 0:
             delay = RETRY_DELAYS[min(attempts, len(RETRY_DELAYS) - 1)]
-            print(f"⏳ Retry {attempts}/{max_att} for {contact['phone']} "
-                  f"in {delay//3600}h...")
+            print(f"[CAMP] Retry {attempts}/{max_att} for {contact['phone']} "
+                  f"in {delay//3600}h")
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=float(delay))
                 # If we reach here, stop was triggered during wait
@@ -457,10 +470,9 @@ async def _call_with_retry(contact: dict, business_number: str,
                     ],
                 }
             )
-            print(f"📞 Attempt {attempts}/{max_att} → "
-                  f"{contact['first_name']} {contact['last_name']} "
-                  f"({contact['phone']}) | SID: {call.sid} | "
-                  f"Status: {call.status}")
+            print(f"[CAMP] Dialing {contact['first_name']} {contact['last_name']}"
+                  f" ({contact['phone']})  attempt {attempts}/{max_att}"
+                  f"  SID: {call.sid}")
 
             # Save call_sid so status callback can find it
             update_contact(campaign_id, contact["contact_id"], {
@@ -491,7 +503,7 @@ async def _call_with_retry(contact: dict, business_number: str,
                         return
 
             # Timeout — status callback never came, mark failed
-            print(f"⚠️  No status callback for {contact['phone']} — marking failed")
+            print(f"[CAMP] [WARN] No status callback for {contact['phone']} — marking failed")
             update_contact(campaign_id, contact["contact_id"], {
                 "status":         "failed",
                 "failure_reason": "status_callback_timeout",
@@ -508,7 +520,7 @@ async def _call_with_retry(contact: dict, business_number: str,
                 13224: "call_timeout",
             }.get(e.code, f"twilio_error_{e.code}")
 
-            print(f"❌ Twilio error {e.code} for {contact['phone']}: {reason}")
+            print(f"[CAMP] [ERR]  Twilio {e.code} for {contact['phone']}: {reason}")
 
             
             # In _call_with_retry, update non_retryable set:
@@ -537,7 +549,7 @@ async def _call_with_retry(contact: dict, business_number: str,
             continue
 
     # All attempts exhausted
-    print(f"❌ All {max_att} attempts failed for {contact['phone']}")
+    print(f"[CAMP] All {max_att} attempt(s) exhausted for {contact['phone']}")
     update_contact(campaign_id, contact["contact_id"], {
         "status":         "failed",
         "failure_reason": f"all_{max_att}_attempts_exhausted",
@@ -568,8 +580,7 @@ async def _run_campaign(campaign_id: str, campaign_file_id: str,
         )
     ]
 
-    print(f"🚀 Campaign {campaign_id}: {len(sorted_contacts)} contacts, "
-          f"{len(groups)} time group(s)")
+    print(f"[CAMP] Running: {len(sorted_contacts)} contacts in {len(groups)} time group(s)")
 
     for ts, group in groups:
         if stop_event.is_set():
@@ -579,7 +590,7 @@ async def _run_campaign(campaign_id: str, campaign_file_id: str,
         if ts:
             wait_secs = ts - time.time()
             if wait_secs > 0:
-                print(f"⏰ Waiting {wait_secs:.0f}s for scheduled batch...")
+                print(f"[CAMP] Waiting {wait_secs:.0f}s for scheduled batch...")
                 try:
                     await asyncio.wait_for(
                         stop_event.wait(), timeout=wait_secs
@@ -714,7 +725,7 @@ def handle_status_callback(campaign_id: str, contact_id: str,
 
     update_contact(campaign_id, contact_id, fields)
     recalculate_counts(campaign_id)
-    print(f"📊 Contact {contact_id} → {new_status} | SID: {call_sid}")
+    print(f"[CAMP] Contact {contact_id} → {new_status}  SID: {call_sid}")
 
 
 def start_campaign_poller(loop: asyncio.AbstractEventLoop):
@@ -724,4 +735,4 @@ def start_campaign_poller(loop: asyncio.AbstractEventLoop):
     """
     global _event_loop
     _event_loop = loop
-    print("✅ Campaign engine ready (API-triggered mode)")
+    print("[ OK ]  CAMP | Campaign engine ready (API-triggered mode)")

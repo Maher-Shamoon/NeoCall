@@ -2,20 +2,15 @@
 
 import app.utils.suppress_warnings  # must be first
 
-# Pre-import pyarrow before any threads start.
-# pyarrow's C extension DLL is not thread-safe during first import on Windows.
-# Importing it here (single-threaded, no CUDA context yet) prevents the
-# access violation crash that occurs when sentence_transformers triggers
-# pyarrow import while CUDA/PyMongo threads are running.
-import pyarrow  # noqa
-import pandas   # noqa
-import sklearn  # noqa
+# Pre-import pyarrow/pandas/sklearn before any threads start (Windows DLL safety).
+try:
+    import pyarrow  # noqa
+    import pandas   # noqa
+    import sklearn  # noqa
+except ImportError:
+    pass
 
 import brain.config  # noqa
-
-import sys
-sys.path.insert(0, r"D:\Desktop\neocall_new\CosyVoice")
-sys.path.insert(0, r"D:\Desktop\neocall_new\CosyVoice\third_party\Matcha-TTS")
 
 import logging
 logging.getLogger("pymongo").setLevel(logging.WARNING)
@@ -37,67 +32,84 @@ from app.api import calls, agent, metrics, live
 
 
 
-def _preload_ml_models():
-    """
-    Pre-load all ONNX/ML models before MongoDB connects.
-    Prevents Windows access violation from PyMongo socket threads
-    conflicting with pyarrow/sklearn DLL initialization.
-    """
-    # Step 0: import problematic DLLs first, single-threaded, no CUDA context
-    import pyarrow   # noqa
-    import pandas    # noqa  
-    import sklearn   # noqa
+import time as _time
 
-    # 1. Kokoro ONNX
-    try:
-        from brain.tts_piper_stream import _get_kokoro
-        _get_kokoro()
-    except Exception as e:
-        print(f"⚠️  Kokoro pre-load failed: {e}")
 
-    # 2. Sentence transformers (triggers pyarrow + sklearn import)
+def _fmt(s: float) -> str:
+    return f"{s:.2f}s"
+
+
+def _preload_embedder():
+    # Must run single-threaded before PyMongo spawns socket threads (Windows DLL safety).
     try:
         from brain.vectorstore import _get_embedder
         _get_embedder()
     except Exception as e:
-        print(f"⚠️  Embedder pre-load failed: {e}")
+        print(f"[FAIL]  EMB | Pre-load failed: {e}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    loop = asyncio.get_event_loop()
-    loop.set_default_executor(
-        __import__('concurrent.futures', fromlist=['ThreadPoolExecutor'])
-        .ThreadPoolExecutor(max_workers=200)
-    )
-    print("✅ Thread pool set to 200 workers")
-    print(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+    import concurrent.futures
+    workers  = settings.THREAD_POOL_WORKERS
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    loop     = asyncio.get_event_loop()
+    loop.set_default_executor(executor)
 
-    # ── STEP 1: Pre-load all ONNX/ML models BEFORE MongoDB connects ──────────
-    # PyMongo spawns background socket threads immediately on connect.
-    # On Windows, those threads conflict with pyarrow/sklearn DLL loading.
-    # Loading ML models first avoids the access violation crash.
-    print("🔄 Pre-loading ML models (before MongoDB connects)...")
-    await loop.run_in_executor(None, _preload_ml_models)
-    print("✅ ML models pre-loaded")
+    print("=" * 60)
+    print(f"  {settings.APP_NAME}  v{settings.APP_VERSION}  —  startup")
+    print("=" * 60)
+    print(f"[ OK ]  SYS | Thread pool: {workers} workers  "
+          f"(~{max(1, workers // 2)} concurrent calls)")
 
-    # ── STEP 2: Now it's safe to connect MongoDB ──────────────────────────────
+    t_total = _time.monotonic()
+
+    # ── STEP 1: Embedder pre-load (before MongoDB, Windows DLL safety) ────────
+    print("[LOAD]  EMB | Pre-loading embedding model...")
+    t0 = _time.monotonic()
+    await loop.run_in_executor(None, _preload_embedder)
+    print(f"[ OK ]  EMB | Embedding model pre-loaded ({_fmt(_time.monotonic()-t0)})")
+
+    # ── STEP 2: MongoDB ───────────────────────────────────────────────────────
+    print("[LOAD]  DB  | Connecting to MongoDB Atlas...")
+    t0 = _time.monotonic()
     await mongodb.connect()
+    print(f"[ OK ]  DB  | MongoDB connected ({_fmt(_time.monotonic()-t0)})")
 
-    # ── STEP 3: Load everything else ─────────────────────────────────────────
+    # ── STEP 3: ASR + TTS + Vectorstore ──────────────────────────────────────
+    print("[LOAD]  ALL | Loading ASR / TTS / Vectorstore...")
+    t0 = _time.monotonic()
     model_manager.load_all()
+    print(f"[ OK ]  ALL | All models loaded ({_fmt(_time.monotonic()-t0)})")
 
-    from brain.asr import warmup as asr_warmup
-    await loop.run_in_executor(None, asr_warmup)
-    print("✅ ASR pool ready")
-
+    # ── STEP 4: Campaign poller ───────────────────────────────────────────────
     from brain.outbound_campaign import start_campaign_poller
     start_campaign_poller(loop)
-    print("✅ Campaign poller started")
+    print("[ OK ]  OBD | Outbound campaign poller started")
 
-    print("✅ Server fully ready — waiting for calls")
-    yield
-    await mongodb.disconnect()
-    print("🛑 Shutdown complete")
+    print("=" * 60)
+    print(f"  READY — total startup: {_fmt(_time.monotonic()-t_total)}")
+    print("  Waiting for calls...")
+    print("=" * 60)
+
+    try:
+        yield
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        pass
+    finally:
+        # ── Shutdown ──────────────────────────────────────────────────────────
+        print("\n[STOP]  SYS | Shutting down...")
+        try:
+            from brain.vectorstore import stop_poller
+            stop_poller()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(mongodb.disconnect(), timeout=3.0)
+        except Exception:
+            pass
+        executor.shutdown(wait=False)
+        print("[ OK ]  SYS | Shutdown complete")
 
 
 app = FastAPI(
@@ -220,5 +232,5 @@ async def media_stream(websocket: WebSocket):
 
 
 
-# uvicorn app.main:app --host 0.0.0.0 --port 8000
+# uvicorn app.main:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 1
 # ngrok http 8000

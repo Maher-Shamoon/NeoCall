@@ -14,7 +14,7 @@ from twilio.twiml.voice_response import VoiceResponse
 
 from brain.asr import transcribe_audio
 from brain.live_voice_loop import ask_brain
-from brain.tts_piper_stream import LivePiperTTSStream
+from brain.tts import TTS
 # 1. Add to imports
 from brain.vectorstore import resolve_user_id, warmup
 
@@ -30,7 +30,7 @@ tts = None
 async def startup_event():
     global tts
     print("🔄 Loading Piper TTS model...")
-    tts = LivePiperTTSStream()
+    tts = TTS()
     warmup()                          # ← preloads all FAISS indexes
     # print("🚀 Server fully ready.")
     print("🚀 Server fully ready. All models loaded.")

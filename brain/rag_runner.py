@@ -8,11 +8,11 @@ from langchain_core.messages import HumanMessage
 from .text_correction_offline import correct_transcription, fast_correct
 # from .tts_piper import LivePiperTTS
 # from .tts_piper_multi import LivePiperTTSMulti
-from .tts_piper_stream import LivePiperTTSStream
+from .tts import TTS
 
 
 graph = None  # lazy init
-tts = LivePiperTTSStream()  # load Piper TTS once
+tts = TTS()
 
 
 def get_graph():

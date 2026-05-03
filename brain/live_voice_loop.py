@@ -9,7 +9,7 @@ import os
 from scipy.io import wavfile
 
 from .asr import transcribe_audio
-from .tts_piper_stream import LivePiperTTSStream
+from .tts import TTS
 from .graph import build_graph
 from langchain_core.messages import HumanMessage
 
@@ -23,7 +23,7 @@ STOP_PHRASES         = ["goodbye", "hang up", "bye", "end call"]
 
 # ── Global state ───────────────────────────────────────────────────────────────
 # tts is lazy — only created when local mic testing runs (__main__).
-# Instantiating LivePiperTTSStream at import time caused a second Kokoro
+# Instantiating TTS at import time caused a second Kokoro
 # load race before the lifespan had a chance to initialise models.
 _tts          = None
 audio_queue   = queue.Queue()
@@ -35,10 +35,10 @@ call_started  = False
 graph = None
 
 
-def _get_local_tts() -> LivePiperTTSStream:
+def _get_local_tts() -> TTS:
     global _tts
     if _tts is None:
-        _tts = LivePiperTTSStream()
+        _tts = TTS()
     return _tts
 
 def get_graph():
@@ -50,30 +50,36 @@ def get_graph():
 
 # ── ask_brain — full version with DB tool + history + agent_notes ──────────────
 def ask_brain(
-    question:    str,
-    user_id:     str  = "",
-    agent_notes: str  = "",
-    history:     list = None,
-    preferred_language: str  = "en",
+    question:           str,
+    user_id:            str  = "",
+    agent_notes:        str  = "",
+    history:            list = None,
+    primary_language:   str  = "en",
     irrelevant_count:   int  = 0,
+    secondary_language: str  = "en",
+    call_type:          str  = "inbound",
+    ai_config:          dict = None,
 ) -> str:
     """
     Invokes the LangGraph pipeline:
       route → (optional db_lookup) → generate
 
-    history: list of {"role": "user"|"assistant", "content": "..."} dicts
-             from the current call. Passed to graph for conversation context.
-             None = no history (first turn or local mic testing).
+    call_type: "inbound" | "outbound" — controls DB lookup and prompt strategy.
+    ai_config: full aiconfigs.preferences dict (assistantName, tone, maxResponseLength, etc.)
     """
     g = get_graph()
     result = g.invoke({
-        "messages":    [HumanMessage(content=question)],
-        "user_id":     user_id,
-        "agent_notes": agent_notes,
-        "history":     history or [],
-        "db_result":   "",      # always start empty — route node fills it
-        "needs_db":    False,   # always start False — route node sets it
-        "preferred_language": preferred_language,
+        "messages":           [HumanMessage(content=question)],
+        "user_id":            user_id,
+        "agent_notes":        agent_notes,
+        "call_type":          call_type,
+        "ai_config":          ai_config or {},
+        "history":            history or [],
+        "db_result":          "",
+        "needs_db":           False,
+        "primary_language":   primary_language,
+        "secondary_language": secondary_language,
+        "active_language":    primary_language,  # route node will update
         "irrelevant_count":   irrelevant_count,
         "db_validation_needed": False,
         "db_schema_hint":     "",

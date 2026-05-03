@@ -1,75 +1,9 @@
-# # app/services/model_manager.py
-
-# from app.core.config import settings
-
-
-# class ModelManager:
-#     def __init__(self):
-#         self._tts = None
-
-#     def load_all(self):
-#         """Called once from app lifespan / startup event."""
-#         self._load_tts()
-#         self._load_vectorstore()      # ← ADD THIS
-
-
-#     def _load_tts(self):
-#         import time
-#         from brain.tts_piper_stream import LivePiperTTSStream, _get_kokoro
-
-#         print("🔄 [ModelManager] Loading TTS...")
-
-#         kokoro_ok = False
-
-#         try:
-#             t0 = time.monotonic()
-#             _get_kokoro()
-#             print(f"   Kokoro loaded in {time.monotonic()-t0:.1f}s")
-#             kokoro_ok = True
-#         except Exception as e:
-#             print(f"   ❌ Kokoro failed: {e}")
-
-        
-
-#         print("─────────────────────────────────────────")
-#         print("🔊 TTS Engine Status:")
-#         print(f"   {'Kokoro (EN/FR):':<20} {'✅ loaded' if kokoro_ok else '❌ failed'}")
-        
-
-#         self._tts = LivePiperTTSStream()
-#         print("✅ [ModelManager] TTS ready")
-
-#     def _load_vectorstore(self):                   # ← ADD THIS METHOD
-#         from brain.vectorstore import warmup
-#         print("🔄 [ModelManager] Loading vectorstore...")
-#         warmup()
-#         print("✅ [ModelManager] Vectorstore ready")
-
-#     @property
-#     def tts(self):
-#         if self._tts is None:
-#             raise RuntimeError("TTS not loaded — call model_manager.load_all() at startup")
-#         return self._tts
-
-
-# model_manager = ModelManager()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # app/services/model_manager.py
+import time
 
-from app.core.config import settings
+
+def _fmt(seconds: float) -> str:
+    return f"{seconds:.2f}s"
 
 
 class ModelManager:
@@ -80,85 +14,68 @@ class ModelManager:
         self._load_tts()
         self._load_vectorstore()
 
-
     def _load_tts(self):
-        import time
+        from brain.tts import TTS
+
+        # ── ElevenLabs ────────────────────────────────────────────────────────
         import os
-        from brain.tts_piper_stream import (
-            _get_kokoro, LivePiperTTSStream, _resolve_language, _synth_sentence
-        )
-        print("🔄 [ModelManager] Loading TTS...")
+        api_key = os.getenv("ELEVENLABS_API_KEY", "").split("#")[0].strip()
+        t0 = time.monotonic()
+        if not api_key:
+            print("[WARN]  TTS | ELEVENLABS_API_KEY not set — TTS will fail on calls")
+        else:
+            try:
+                from elevenlabs.client import ElevenLabs
+                ElevenLabs(api_key=api_key)   # validate + pre-warm httpx session
+                print(f"[ OK ]  TTS | ElevenLabs client ready ({_fmt(time.monotonic()-t0)})")
+            except ImportError:
+                print("[FAIL]  TTS | elevenlabs package not installed — run: pip install elevenlabs")
+            except Exception as e:
+                print(f"[FAIL]  TTS | ElevenLabs init error: {e}")
+
+        self._tts = TTS()
+
+        # ── Deepgram ASR ──────────────────────────────────────────────────────
+        from brain.asr import warmup as asr_warmup
+        t0 = time.monotonic()
         try:
-            t0 = time.monotonic()
-            _kokoro = _get_kokoro()
-            elapsed = time.monotonic() - t0
-            device = os.getenv("TTS_DEVICE", "cpu").upper()
-            print(f"✅ [ModelManager] Kokoro ready ({device}) in {elapsed:.1f}s")
-            providers = _kokoro.sess.get_providers()
-            print("Kokoro providers:", providers)
-
-            # ── Pre-warm voices ───────────────────────────────────────────────
-            # First synthesis on each voice triggers ONNX graph compile + voice
-            # tensor load (4-5 seconds on CUDA). Doing it here at startup means
-            # the first real call gets sub-second TTS instead of a 5s cold start.
-            warmup_langs = os.getenv(
-                "KOKORO_WARMUP_LANGS", "en,hi,fr"
-            ).split(",")
-            print(f"🔄 [ModelManager] Pre-warming voices: {warmup_langs}")
-            for lang in warmup_langs:
-                lang = lang.strip()
-                if not lang:
-                    continue
-                try:
-                    t0 = time.monotonic()
-                    lang_code, voice = _resolve_language(lang)
-                    audio, _ = _synth_sentence("Hello, warming up.", lang_code, voice)
-                    if audio is not None:
-                        print(f"   {lang_code}/{voice}: {time.monotonic()-t0:.2f}s")
-                    else:
-                        print(f"   ⚠️  {lang}: produced no audio")
-                except Exception as e:
-                    print(f"   ⚠️  {lang} warmup failed: {e}")
+            asr_warmup()
+            print(f"[ OK ]  ASR | Deepgram nova-2 ready ({_fmt(time.monotonic()-t0)})")
         except Exception as e:
-            print(f"❌ [ModelManager] Kokoro failed: {e}")
-        self._tts = LivePiperTTSStream()
-        print("✅ [ModelManager] TTS ready")
-
-
-
+            print(f"[WARN]  ASR | Deepgram warmup issue: {e}")
 
     def _load_vectorstore(self):
         from brain.vectorstore import warmup, _get_embedder
-        print("🔄 [ModelManager] Loading vectorstore...")
+        import os
+
+        device = os.getenv("EMBEDDING_DEVICE", "cpu")
+        model  = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
+
+        # ── Embedder ──────────────────────────────────────────────────────────
+        print(f"[LOAD]  EMB | Loading {model} on {device.upper()}...")
+        t0 = time.monotonic()
         try:
-            _get_embedder()  # returns cached singleton — already loaded, instant
-            warmup()         # MongoDB already connected by now, safe to use
-            print("✅ [ModelManager] Vectorstore ready")
+            _get_embedder()
+            print(f"[ OK ]  EMB | Embedding model ready ({_fmt(time.monotonic()-t0)})")
+        except Exception as e:
+            print(f"[FAIL]  EMB | Embedder load failed: {e}")
+            print(f"        EMB | Fix: check EMBEDDING_MODEL and EMBEDDING_DEVICE in .env")
+            return
+
+        # ── Vectorstore ───────────────────────────────────────────────────────
+        t0 = time.monotonic()
+        try:
+            warmup()
+            print(f"[ OK ]  RAG | Vectorstore + knowledge indexes ready ({_fmt(time.monotonic()-t0)})")
         except Exception as e:
             import traceback
-            print("❌ Vectorstore failed:", e)
+            print(f"[FAIL]  RAG | Vectorstore warmup failed: {e}")
             traceback.print_exc()
-
-
-
-    # def _load_vectorstore(self):
-    #     from brain.vectorstore import warmup
-    #     print("🔄 [ModelManager] Loading vectorstore...")
-    #     try:
-    #         warmup()
-    #         print("✅ [ModelManager] Vectorstore ready")
-    #     except Exception as e:
-    #         import traceback
-    #         print("❌ [ModelManager] Vectorstore failed:")
-    #         traceback.print_exc()
-    #         raise  # Re-raise so the crash is visible
-
-
 
     @property
     def tts(self):
         if self._tts is None:
-            raise RuntimeError("TTS not loaded")
+            raise RuntimeError("TTS not loaded — call model_manager.load_all() at startup")
         return self._tts
 
 

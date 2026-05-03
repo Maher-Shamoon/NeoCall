@@ -170,13 +170,12 @@ numpy
 scipy
 
 # ── ASR ──────────────────────────────────────────────────────────────────────
-faster-whisper
+deepgram-sdk
 
 # ── TTS ──────────────────────────────────────────────────────────────────────
-kokoro-onnx
-soundfile
-pydub
+elevenlabs
 sounddevice
+soxr
 
 # ── Audio processing ──────────────────────────────────────────────────────────
 webrtcvad

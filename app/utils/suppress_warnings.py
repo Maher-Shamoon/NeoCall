@@ -3,6 +3,17 @@
 # Import this at the very top of app/main.py (before any other imports)
 # to silence all cosmetic deprecation warnings from third-party libraries.
 
+import sys
+import io
+
+# Force UTF-8 stdout/stderr on Windows so emoji in print() never crash.
+# uvicorn captures stdout; Python defaults to cp1252 on Windows terminals
+# which cannot encode emoji characters (✅ ⚠️ 🚀 etc).
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+if sys.stderr.encoding and sys.stderr.encoding.lower() != "utf-8":
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
 import warnings
 import logging
 
