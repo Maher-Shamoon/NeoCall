@@ -105,7 +105,7 @@ Respond with ONLY the JSON object, no explanation, no markdown:
         result = json.loads(match.group())
 
         # Validate
-        valid_intents = {"billing", "technical", "support", "sales", "general"}
+        valid_intents = {"billing", "technical", "support", "sales", "appointment", "reminder", "general"}
         intent = result.get("caller_intent", "general").lower()
         if intent not in valid_intents:
             intent = "general"

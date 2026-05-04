@@ -106,6 +106,7 @@ def _query_mongodb(db_url: str, user_question: str) -> str:
             return ""
 
         collections = db.list_collection_names()
+        print(f"[DB]   Connected → db={db.name} | collections={collections}")
         if not collections:
             return "DATABASE_EMPTY"
 
@@ -143,7 +144,9 @@ Rules:
         query_obj  = json.loads(match.group())
         collection = query_obj.get("collection", "none")
 
+        print(f"[DB]   LLM query → collection={collection} filter={query_obj.get('filter', {})}")
         if collection == "none" or collection not in collections:
+            print(f"[DB]   collection '{collection}' not found in {collections}")
             return ""
 
         results = list(
@@ -152,6 +155,7 @@ Rules:
             .limit(min(int(query_obj.get("limit", 5)), 10))
         )
 
+        print(f"[DB]   Found {len(results)} record(s) in '{collection}'")
         if not results:
             return "NO_RECORDS"
 
@@ -260,12 +264,14 @@ def get_company_db_url(user_id: str) -> Optional[str]:
         url = (doc or {}).get("companyDatabaseUrl", "") or ""
         url = url.strip()
         if not url:
+            print(f"[DB]   companyDatabaseUrl is empty for user {user_id[:8]}")
             result: Optional[str] = None
         elif _is_atlas_ui_url(url):
-            print(f"⚠️  companyDatabaseUrl is a MongoDB Atlas UI URL, not a connection string. "
-                  f"Business must provide: mongodb+srv://user:pass@cluster.mongodb.net/dbname")
+            print(f"[DB]   companyDatabaseUrl is a MongoDB Atlas UI URL — not usable. "
+                  f"Provide: mongodb+srv://user:pass@cluster.mongodb.net/dbname")
             result = None
         else:
+            print(f"[DB]   companyDatabaseUrl loaded for user {user_id[:8]}: {url[:40]}...")
             result = url
 
         with _cache_lock:
@@ -300,17 +306,34 @@ def query_company_db(db_url: str, user_question: str) -> str:
 
 
 def needs_db_lookup(question: str, agent_notes: str = "") -> bool:
-    """Fast heuristic — does this question need a live DB lookup?"""
-    keywords = [
-        "order", "invoice", "account", "balance", "payment", "status",
-        "track", "shipment", "delivery", "appointment", "booking",
-        "record", "history", "transaction", "receipt", "bill",
-        "subscription", "plan", "expire", "due", "overdue",
-        "my ", "check ", "find ", "look up", "search ", "where is",
-        "when is", "what is my", "show me", "tell me my", "shipped",
-    ]
-    q = question.lower()
-    return any(kw in q for kw in keywords)
+    """
+    Determines whether the user's question requires a live database lookup.
+    Uses LLM classification so it works in ANY language/script without hardcoded
+    keyword lists. Falls back to False on error (safe default — no spurious lookups).
+    """
+    if not question or not question.strip():
+        return False
+    try:
+        from langchain_core.output_parsers import StrOutputParser
+        from langchain_core.prompts import ChatPromptTemplate
+
+        llm    = _get_llm(0)
+        prompt = ChatPromptTemplate.from_template(
+            "Does the following customer message require looking up personal "
+            "or account-specific information from a database? Examples that DO: "
+            "asking about their order status, delivery, invoice, payment, account "
+            "balance, product they purchased, booking, subscription, tracking. "
+            "Examples that do NOT: general product questions, pricing, business "
+            "hours, greetings, complaints about quality.\n\n"
+            "The message may be in any language. Evaluate the intent, not the words.\n\n"
+            "Customer message: \"{question}\"\n\n"
+            "Reply with exactly one word: YES or NO."
+        )
+        result = (prompt | llm | StrOutputParser()).invoke({"question": question})
+        return result.strip().upper().startswith("YES")
+    except Exception as e:
+        print(f"[DB]   needs_db_lookup error: {e} — defaulting to False")
+        return False
 
 
 def get_db_schema_hint(db_url: str) -> str:
@@ -351,6 +374,7 @@ def get_db_schema_hint(db_url: str) -> str:
                     fields = [k for k in sample.keys() if k != "_id"][:8]
                     schema_hint.append(f"{col_name}: {', '.join(fields)}")
             result = "\n".join(schema_hint)
+            print(f"[DB]   Schema hint loaded → db={db.name}\n{result}")
 
         with _cache_lock:
             _schema_hint_cache[db_url] = (now, result)

@@ -64,17 +64,44 @@ CONVERSATION STYLE (applies to every language):
 
 
 _SCRIPT_MAP: dict[str, tuple[str, str]] = {
-    "en": ("English",          "Latin"),
-    "ur": ("Urdu",             "Nastaliq/Urdu script"),
-    "hi": ("Hindi",            "Devanagari script"),
-    "ar": ("Arabic",           "Arabic script"),
-    "fr": ("French",           "Latin"),
-    "es": ("Spanish",          "Latin"),
-    "de": ("German",           "Latin"),
+    # Latin-script languages
+    "en": ("English",       "Latin"), "fr": ("French",       "Latin"),
+    "es": ("Spanish",       "Latin"), "pt": ("Portuguese",   "Latin"),
+    "it": ("Italian",       "Latin"), "de": ("German",       "Latin"),
+    "nl": ("Dutch",         "Latin"), "pl": ("Polish",       "Latin"),
+    "sv": ("Swedish",       "Latin"), "da": ("Danish",       "Latin"),
+    "no": ("Norwegian",     "Latin"), "fi": ("Finnish",      "Latin"),
+    "tr": ("Turkish",       "Latin"), "id": ("Indonesian",   "Latin"),
+    "ms": ("Malay",         "Latin"), "vi": ("Vietnamese",   "Latin"),
+    "ro": ("Romanian",      "Latin"), "cs": ("Czech",        "Latin"),
+    "sk": ("Slovak",        "Slovak/Latin"), "hu": ("Hungarian", "Latin"),
+    "ca": ("Catalan",       "Latin"), "et": ("Estonian",     "Latin"),
+    "lv": ("Latvian",       "Latin"), "lt": ("Lithuanian",   "Latin"),
+    "bs": ("Bosnian",       "Latin"), "hr": ("Croatian",     "Latin"),
+    "sl": ("Slovenian",     "Latin"), "tl": ("Tagalog",      "Latin"),
+    # Cyrillic-script languages
+    "ru": ("Russian",       "Cyrillic script"), "uk": ("Ukrainian", "Cyrillic script"),
+    "bg": ("Bulgarian",     "Cyrillic script"), "sr": ("Serbian",   "Cyrillic script"),
+    "mk": ("Macedonian",    "Cyrillic script"), "be": ("Belarusian","Cyrillic script"),
+    # Devanagari-script languages
+    "hi": ("Hindi",         "Devanagari script"), "mr": ("Marathi",  "Devanagari script"),
+    "ne": ("Nepali",        "Devanagari script"),
+    # Arabic/Perso-Arabic-script languages
+    "ar": ("Arabic",        "Arabic script"),
+    "ur": ("Urdu",          "Nastaliq/Urdu script"),
+    "fa": ("Persian",       "Persian script"),
+    "he": ("Hebrew",        "Hebrew script"),
+    # South/Southeast Asian scripts
     "zh": ("Mandarin Chinese", "Chinese characters"),
-    "ja": ("Japanese",         "Japanese script"),
-    "pt": ("Portuguese",       "Latin"),
-    "it": ("Italian",          "Latin"),
+    "ja": ("Japanese",      "Japanese script (Hiragana/Katakana/Kanji)"),
+    "ko": ("Korean",        "Hangul script"),
+    "th": ("Thai",          "Thai script"),
+    "bn": ("Bengali",       "Bengali script"),
+    "gu": ("Gujarati",      "Gujarati script"),
+    "ta": ("Tamil",         "Tamil script"),
+    "te": ("Telugu",        "Telugu script"),
+    "kn": ("Kannada",       "Kannada script"),
+    "el": ("Greek",         "Greek script"),
 }
 
 
@@ -199,23 +226,38 @@ def route(state: AgentState) -> AgentState:
     # Inbound calls: DB lookup allowed
     db_url = get_company_db_url(user_id) if user_id else None
 
-    if not db_url or not needs_db_lookup(question, agent_notes):
+    needs_lookup = needs_db_lookup(question, agent_notes)
+    if not db_url:
+        print(f"[DB]   route: no db_url for user {user_id[:8] if user_id else '?'}")
+    elif not needs_lookup:
+        print(f"[DB]   route: question doesn't trigger DB lookup")
+    if not db_url or not needs_lookup:
         return {**state, "active_language": active, "needs_db": False, "db_result": "",
                 "db_validation_needed": False, "db_schema_hint": ""}
 
     # Check if we already have customer identification from history.
-    history_text = _format_history(history).lower()
+    # Patterns cover English, Urdu/Hindi, and Arabic — history may be in any script.
+    history_text = _format_history(history)
+    history_lower = history_text.lower()
     import re
     id_patterns = [
         r"\border\s*(id|number|#|no\.?)\b",
         r"\border\s+\d{2,}\b",
         r"\bmy\s+name\s+is\b",
-        r"[\w.+-]+@[\w-]+\.[\w.-]+",
-        r"\b\+?\d{7,15}\b",
+        r"[\w.+-]+@[\w-]+\.[\w.-]+",   # email
+        r"\b\+?\d{7,15}\b",            # phone / numeric ID
         r"\baccount\s*(id|number|#|no\.?)\b",
         r"\binvoice\s*(id|number|#|no\.?)\b",
         r"\bcustomer\s*(id|number|#|no\.?)\b",
         r"\btracking\s*(id|number|#|no\.?)\b",
+        r"\d{3,}",                      # any 3+ digit number = likely an ID
+        # Urdu/Hindi name/identity phrases
+        r"میرا\s+نام",                  # "mera naam" (my name)
+        r"میں\s+ہوں",                   # "main hoon" (I am)
+        r"مجھے\s+\w+\s+کہتے",          # "mujhe X kehte hain"
+        r"نام\s+ہے",                    # "naam hai"
+        r"मेरा\s+नाम",                  # Hindi: mera naam
+        r"اسمي",                        # Arabic: my name is
     ]
     has_id_info = any(re.search(p, history_text) for p in id_patterns)
 
@@ -245,7 +287,10 @@ def db_lookup(state: AgentState) -> AgentState:
                    if history_text else question
 
     result = query_company_db(db_url, enriched_q)
-    print(f"🗄️  DB result: {result[:120] if result else 'empty'}")
+    if result and result not in ("NO_RECORDS", "DATABASE_EMPTY"):
+        print(f"[DB]   Result ({len(result)} chars): {result[:120]}...")
+    else:
+        print(f"[DB]   Result: {result or 'empty'}")
     return {**state, "db_result": result}
 
 
@@ -375,12 +420,20 @@ BUSINESS KNOWLEDGE (use only to support the script):
 RULES:
 1. You have ALREADY greeted the customer (see conversation history above). Do NOT greet again or re-introduce yourself. Continue the conversation naturally from where it left off.
 2. If the customer asks who you are or your name, answer with your name from the PERSONA block above. Do not re-deliver the full opening greeting.
-3. Stay STRICTLY on the call script. Never stray from it.
-4. If the customer asks about orders, accounts, database records, or any personal data — politely decline and say you're not able to access account details on this call, then redirect to the script topic.
-5. State ALL specifics from the script: amounts, dates, deadlines, offers explicitly.
-6. If you cannot answer something from the script or knowledge — say "I don't have that detail right now." Never make up information.
-7. If the call's main purpose is achieved, thank them warmly and end with [END_CALL].
-8. If the customer is OFF-TOPIC, steer back to script AND append [IRRELEVANT] at the very end of your response.
+3. LANGUAGE: Always respond in the SAME language and script the customer used in their latest message. If they switch language, switch with them immediately.
+4. Stay STRICTLY on the call script. Never stray from it.
+5. If the customer asks about orders, accounts, database records, or any personal data — politely decline and say you're not able to access account details on this call, then redirect to the script topic.
+6. State ALL specifics from the script: amounts, dates, deadlines, offers explicitly.
+7. If you cannot answer something from the script or knowledge — say so briefly in the customer's language. Never make up information.
+8. CALL CLOSING FLOW — follow this order strictly:
+   a. Deliver the script message clearly.
+   b. When the customer acknowledges, agrees, confirms, or expresses any clear intention toward the call's goal (regardless of the exact words or language they use), treat that as the objective being confirmed.
+   c. Once confirmed, ask: "Is there anything else you'd like to know?" (in the customer's language).
+   d. If the customer says no / nothing more / gives a short dismissal — thank them warmly, say a natural goodbye, then append [END_CALL] at the very end.
+   e. If the customer asks something else — answer it, then return to step (c).
+   f. Do NOT fire [END_CALL] before asking "anything else?" at least once after the objective is confirmed.
+   g. When firing [END_CALL], always include a warm goodbye sentence BEFORE the [END_CALL] marker — never end silently.
+9. If the customer is OFF-TOPIC, steer back to script AND append [IRRELEVANT] at the very end of your response.
 
 Customer said: {question}
 Your response:"""
@@ -406,11 +459,16 @@ BUSINESS KNOWLEDGE:
 RULES:
 1. You have ALREADY greeted the customer (see conversation history). Do NOT greet again.
 2. If the customer asks who you are or your name, answer with your name from the PERSONA block. Do not re-deliver the greeting.
-3. Answer from business knowledge or database results only.
-4. If the answer is not available: say "I'm sorry, I don't have that information. Please contact our support team." Never guess.
-5. If the customer's query is fully resolved and they have no more questions, thank them and say goodbye with [END_CALL].
-6. Use conversation history to avoid repeating yourself or re-asking for info already given.
-7. If the customer is OFF-TOPIC, note it AND append [IRRELEVANT] at the very end.
+3. LANGUAGE: Always respond in the SAME language and script the customer used in their latest message. If the customer switches language mid-call, switch with them immediately and stay in their new language for all remaining turns. Never refuse a language switch request.
+4. Answer from business knowledge or database results only.
+5. If the answer is not available: say so briefly in the customer's language. Never guess or fabricate information.
+6. CALL CLOSING FLOW — follow this order strictly:
+   a. After answering the customer's question fully, ask if they need anything else — in the customer's language.
+   b. If the customer says no / nothing more / gives a short dismissal — thank them warmly, say a natural goodbye in their language, then append [END_CALL] at the very end.
+   c. If the customer has another question — answer it, then return to step (a).
+   d. When firing [END_CALL], always include a warm goodbye sentence BEFORE the [END_CALL] marker — never end silently.
+7. Use conversation history to avoid repeating yourself or re-asking for info already given.
+8. If the customer is OFF-TOPIC, note it AND append [IRRELEVANT] at the very end.
 
 Customer: {question}
 Response:"""

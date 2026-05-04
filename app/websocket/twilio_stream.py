@@ -27,6 +27,11 @@ from brain.localization import (
     get_hold_messages,
     get_greeting,
     get_unknown_number_message,
+    get_silence_prompt,
+    get_closing_message,
+    get_goodbye_message,
+    get_repeat_warn_message,
+    get_llm_timeout_message,
     _normalize as _ln,
 )
 
@@ -84,6 +89,8 @@ def _is_hangup(text: str, history: list) -> bool:
             "Conversation so far:\n{ctx}\n\nUser's latest message: \"{msg}\"\n\n"
             "Is the user clearly trying to END the call (saying goodbye, done, "
             "no more questions, hanging up)?\n"
+            "Answer NO if the user is asking a question, making a request, "
+            "asking to change language, or still engaged in the conversation.\n"
             "Reply with exactly one word: YES or NO."
         )
         llm = ChatGroq(model=LLM_MODEL, temperature=0)
@@ -192,6 +199,33 @@ async def handle_media_stream(websocket: WebSocket):
     MAX_HISTORY_TURNS = 10
     irrelevant_count  = 0
 
+    # ── Last detected language — updated every turn, used for all prompts ────
+    # Ensures hold messages, silence prompts, and closing texts are in the
+    # same language the caller just used, not hardcoded to primary language.
+    last_detected_lang = ""   # empty until first user turn; falls back to primary
+
+    # ── Per-call log tag (set after start event, used in every print) ─────────
+    # Makes concurrent call logs distinguishable in the terminal.
+    call_tag = "[CALL]"
+
+    # ── Silence-based "anything else?" prompting ──────────────────────────────
+    # The 15s window runs ONLY when:
+    #   - Agent TTS has finished (not speaking)
+    #   - User has not spoken since TTS ended
+    #   - Agent is not processing a response
+    # silence_eligible_since = None means window is NOT running.
+    # It is set to now() ONLY when TTS finishes.
+    # It is cleared to None when user speaks OR TTS starts.
+    CALLER_SILENCE_TIMEOUT   = float(os.getenv("CALLER_SILENCE_TIMEOUT", "15"))
+    silence_eligible_since: float | None = None   # None = window not active
+    silence_prompt_fired     = False
+
+    # ── Repeated-question detection ───────────────────────────────────────────
+    # If the caller says essentially the same thing 3 consecutive turns,
+    # warn once; on the 4th repeat — fire hangup without waiting for more speech.
+    _last_texts: list[str] = []    # sliding window of last 4 user utterances
+    repeated_count = 0
+
     vad           = webrtcvad.Vad(settings.VAD_AGGRESSIVENESS)
     sample_rate   = 8000
     frame_size    = int(sample_rate * 20 / 1000) * 2  # 320 bytes = 20ms
@@ -223,8 +257,12 @@ async def handle_media_stream(websocket: WebSocket):
 
     # ── send_tts ──────────────────────────────────────────────────────────────
 
-    async def send_tts(ws: WebSocket, sid: str, text: str):
-        nonlocal is_playing_tts
+    async def send_tts(ws: WebSocket, sid: str, text: str, tts_lang: str = ""):
+        nonlocal is_playing_tts, silence_eligible_since
+        # tts_lang: the language the agent is actually speaking this turn.
+        # Falls back to primary_language if not specified (e.g. greeting, silence prompts).
+        # Always normalize — primary_language may be a full name like "English".
+        _lang = _ln(tts_lang or primary_language)
         if not text or not text.strip():
             return
 
@@ -244,7 +282,7 @@ async def handle_media_stream(websocket: WebSocket):
             def _produce():
                 try:
                     for frame in model_manager.tts.stream_8k_pcm(
-                        text, primary_language, user_id, audio_url
+                        text, _lang, user_id, audio_url
                     ):
                         if not is_playing_tts:
                             break
@@ -256,9 +294,8 @@ async def handle_media_stream(websocket: WebSocket):
 
             threading.Thread(target=_produce, daemon=True).start()
 
-            first_frame    = True
-            next_send_time = time.monotonic()
-            sent           = 0
+            first_frame = True
+            sent        = 0
 
             while True:
                 try:
@@ -275,8 +312,7 @@ async def handle_media_stream(websocket: WebSocket):
                 if first_frame:
                     tts_times.append(time.monotonic() - t0)
                     print(f"[TTS]  first frame: {tts_times[-1]:.2f}s")
-                    first_frame    = False
-                    next_send_time = time.monotonic()
+                    first_frame = False
 
                 mulaw_chunk = audioop.lin2ulaw(frame, 2)
                 try:
@@ -294,17 +330,16 @@ async def handle_media_stream(websocket: WebSocket):
                 except Exception:
                     break
 
-                sent           += 1
-                next_send_time += 0.020
-                sleep_s = next_send_time - time.monotonic()
-                if sleep_s > 0:
-                    await asyncio.sleep(sleep_s)
+                sent += 1
 
             if sent == 0:
                 print("[TTS]  [WARN] No audio frames produced — check ElevenLabs API")
 
         finally:
             is_playing_tts = False
+            # TTS just finished — start the silence window NOW.
+            # This is the only place silence_eligible_since gets set to a timestamp.
+            silence_eligible_since = time.monotonic()
 
     # ── cancel_tts ────────────────────────────────────────────────────────────
 
@@ -348,48 +383,140 @@ async def handle_media_stream(websocket: WebSocket):
             # ── ASR ───────────────────────────────────────────────────────────
             t0       = time.monotonic()
             audio_np = np.frombuffer(captured, dtype=np.int16).astype(np.float32) / 32768.0
-            # Pass None when auto_detect is on so Deepgram picks the language
-            # automatically — required for Urdu and other nova-2 limited codes.
-            asr_lang = None if auto_detect else primary_language
-            try:
-                user_text = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        transcribe_audio, audio_np, asr_lang, 8000, False
-                    ),
-                    timeout=10.0,
-                )
-            except asyncio.TimeoutError:
-                print(f"[ASR]  TIMEOUT (10s) — skipping turn")
-                return
-            asr_elapsed = time.monotonic() - t0
 
-            # If auto-detect returned empty and we have a non-English secondary
-            # language, retry once with the secondary language code explicitly.
-            # Deepgram auto-detect can miss non-Latin scripts on short utterances.
-            if not user_text.strip() and auto_detect:
-                sec_code = _ln(secondary_language)
-                pri_code = _ln(primary_language)
-                retry_lang = sec_code if sec_code not in ("en", pri_code) else pri_code
-                if retry_lang != "en":
-                    try:
-                        user_text = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                transcribe_audio, audio_np, retry_lang, 8000, False
-                            ),
+            pri_code = _ln(primary_language)
+            sec_code = _ln(secondary_language)
+
+            # ASR strategy (latency-optimised):
+            #
+            # When auto_detect=True AND the business has a non-English
+            # primary/secondary language configured, skip the wasted auto-detect
+            # round-trip (lang=None) and go straight to explicit language codes
+            # in parallel. Auto-detect on short 8kHz audio is unreliable for
+            # non-Latin scripts (Urdu, Arabic, Hindi, CJK, etc.) and adds a
+            # full extra API round-trip (~300-500ms) before the retry fires.
+            #
+            # Strategy selection:
+            #   - English-only config → single auto-detect pass (lang=None, fast)
+            #   - Non-English primary → parallel: primary + secondary (no auto-detect)
+            #   - Non-English secondary only → parallel: en(auto) + secondary
+
+            if not auto_detect:
+                # Auto-detect off — use primary language directly
+                first_lang = primary_language
+                parallel_langs = None
+            elif pri_code != "en":
+                # Non-English primary: run primary + secondary in parallel, skip auto-detect
+                _asr_seen: set = set()
+                parallel_langs = []
+                for code in (pri_code, sec_code):
+                    if code and code not in _asr_seen:
+                        parallel_langs.append(code)
+                        _asr_seen.add(code)
+                first_lang = None   # not used; parallel path handles it
+            elif sec_code != "en":
+                # English primary, non-English secondary: run BOTH explicitly in parallel.
+                # DO NOT use lang=None (auto-detect) here — Deepgram auto-detect on
+                # short 8kHz telephone audio with non-Latin scripts (Urdu, Arabic, Hindi)
+                # frequently misidentifies as English and returns garbled romanised text.
+                # Firing the explicit secondary code gives the correct script transcript.
+                parallel_langs = ["en", sec_code]
+                first_lang = None
+            else:
+                # Both English — single auto-detect pass
+                first_lang = None
+                parallel_langs = None
+
+            user_text = ""
+
+            if parallel_langs is not None:
+                # Fire all language probes in parallel, collect all results,
+                # then pick the best one based on script-match heuristic.
+                # We do NOT blindly take the first non-empty result because
+                # the English probe often returns garbled romanised text when
+                # the caller is actually speaking a non-Latin language.
+                asr_tasks = [
+                    asyncio.create_task(
+                        asyncio.wait_for(
+                            asyncio.to_thread(transcribe_audio, audio_np, lang, 8000, False),
                             timeout=10.0,
                         )
-                        if user_text.strip():
-                            print(f"[ASR]  retry with lang={retry_lang} succeeded")
-                    except Exception:
-                        pass
+                    )
+                    for lang in parallel_langs
+                ]
+                results = await asyncio.gather(*asr_tasks, return_exceptions=True)
 
+                # Build list of (lang_code, transcript) for non-empty results
+                candidates = []
+                for lang, res in zip(parallel_langs, results):
+                    if isinstance(res, str) and res.strip():
+                        candidates.append((lang or "auto", res.strip()))
+
+                if candidates:
+                    # Score each candidate by how well the transcript script matches
+                    # the expected script for that language probe.
+                    #
+                    # Problem with naive "prefer non-Latin if it exists":
+                    #   - The Urdu probe ALWAYS returns Urdu-script text, even when
+                    #     the caller spoke English. So it always "wins" even wrongly.
+                    #
+                    # Better approach: measure the RATIO of expected-script chars
+                    # in the transcript. A genuine Urdu utterance → high Urdu ratio
+                    # from the Urdu probe AND low Latin ratio from the English probe.
+                    # A genuine English utterance → high Latin ratio from en probe
+                    # AND mostly Latin (romanized) from the Urdu probe too.
+                    # Winner = candidate whose transcript best matches its own script.
+
+                    def _script_score(lang_code: str, text: str) -> float:
+                        """Fraction of alpha chars that match the expected script."""
+                        alpha = [ch for ch in text if ch.isalpha()]
+                        if not alpha:
+                            return 0.0
+                        if lang_code == "en":
+                            # Expect Latin script (Basic Latin + Latin Extended)
+                            latin = sum(1 for ch in alpha if ord(ch) <= 0x024F)
+                            return latin / len(alpha)
+                        else:
+                            # Expect non-Latin script (Urdu, Arabic, Hindi, etc.)
+                            non_latin = sum(1 for ch in alpha if ord(ch) > 0x024F)
+                            return non_latin / len(alpha)
+
+                    best_lang, best_text = candidates[0]
+                    best_score = _script_score(candidates[0][0], candidates[0][1])
+                    for lang_code, transcript in candidates[1:]:
+                        score = _script_score(lang_code, transcript)
+                        if score > best_score:
+                            best_score = score
+                            best_lang, best_text = lang_code, transcript
+
+                    chosen_lang, user_text = best_lang, best_text
+                    scores_str = " | ".join(
+                        f"{lc}={_script_score(lc, tx):.2f}" for lc, tx in candidates
+                    )
+                    print(f"[ASR]  scores: {scores_str} → {chosen_lang} won: \"{user_text[:60]}\"")
+            else:
+                try:
+                    user_text = await asyncio.wait_for(
+                        asyncio.to_thread(transcribe_audio, audio_np, first_lang, 8000, False),
+                        timeout=10.0,
+                    )
+                except asyncio.TimeoutError:
+                    print("[ASR]  TIMEOUT (10s) — skipping turn")
+                    return
+
+            asr_elapsed = time.monotonic() - t0
             asr_times.append(asr_elapsed)
 
             if not call_active or not user_text.strip():
-                print(f"[ASR]  ({asr_elapsed:.2f}s) — empty transcription, skipping")
+                print(f"{call_tag} [ASR]  ({asr_elapsed:.2f}s) — empty, skipping")
                 return
 
-            print(f"\n[ASR]  ({asr_elapsed:.2f}s) \"{user_text.strip()}\"")
+            print(f"\n{call_tag} [ASR]  ({asr_elapsed:.2f}s) \"{user_text.strip()}\"")
+
+            # ── User spoke — stop the silence window ──────────────────────────
+            nonlocal silence_eligible_since, silence_prompt_fired
+            silence_eligible_since = None   # window not active while user/agent exchange is live
+            silence_prompt_fired   = False
 
             # ── History ───────────────────────────────────────────────────────
             conversation_history.append({"role": "user", "content": user_text.strip()})
@@ -401,27 +528,73 @@ async def handle_media_stream(websocket: WebSocket):
                 await broadcaster.broadcast_turn(stream_sid, "user", user_text.strip(), _now_iso())
             total_turns += 1
 
-            # ── Hang-up detection (keyword + LLM-backed) ─────────────────────
-            if await asyncio.to_thread(_is_hangup, user_text, conversation_history):
-                print("[CALL] Hang-up intent detected — saying goodbye")
+            # ── Language detection — must run before hangup so goodbye uses
+            # the caller's actual last language, not the business primary ────────
+            from brain.graph import _detect_active_language
+            detected_lang = _detect_active_language(
+                user_text, primary_language, secondary_language
+            )
+
+            # Track last detected language for hold/silence/close prompts
+            nonlocal last_detected_lang
+            last_detected_lang = detected_lang
+
+            # ── Repeated-question detection ───────────────────────────────────
+            # Tracks last 4 user utterances. If 3 consecutive turns are >60%
+            # similar (same words), warn; on the 4th — fire hangup immediately.
+            nonlocal repeated_count, _last_texts
+            _last_texts.append(user_text.strip().lower())
+            if len(_last_texts) > 4:
+                _last_texts.pop(0)
+
+            def _is_repeat(texts: list) -> bool:
+                if len(texts) < 2:
+                    return False
+                words_last = set(texts[-1].split())
+                words_prev = set(texts[-2].split())
+                if not words_last or not words_prev:
+                    return False
+                return len(words_last & words_prev) / max(len(words_last), len(words_prev)) > 0.6
+
+            if _is_repeat(_last_texts):
+                repeated_count += 1
+            else:
+                repeated_count = 0
+
+            if repeated_count >= 3:
+                print(f"{call_tag} [WARN] Repeated question x{repeated_count+1} — ending call")
                 user_hung_up = True
                 call_active  = False
-                # Say a polite goodbye before closing
-                _goodbye_map = {
-                    "en": "Thank you for your time! Goodbye.",
-                    "ur": "آپ کا شکریہ! خدا حافظ۔",
-                    "hi": "आपका समय देने के लिए धन्यवाद! अलविदा।",
-                    "ar": "شكراً لوقتك! مع السلامة.",
-                    "fr": "Merci pour votre temps ! Au revoir.",
-                    "es": "¡Gracias por su tiempo! Adiós.",
-                    "de": "Danke für Ihre Zeit! Auf Wiedersehen.",
-                }
-                goodbye_text = _goodbye_map.get(_ln(primary_language), _goodbye_map["en"])
+                await cancel_tts()
+                warn_text = get_repeat_warn_message(detected_lang)
+                if stream_sid:
+                    await mongodb.add_turn(stream_sid, "assistant", warn_text)
+                    await broadcaster.broadcast_turn(stream_sid, "assistant", warn_text, _now_iso())
+                warn_task = asyncio.create_task(send_tts(websocket, stream_sid, warn_text, detected_lang))
+                try:
+                    await asyncio.wait_for(warn_task, timeout=10.0)
+                except Exception:
+                    pass
+                return
+
+            # ── Hang-up detection (keyword + LLM-backed) ─────────────────────
+            if await asyncio.to_thread(_is_hangup, user_text, conversation_history):
+                print(f"{call_tag} [CALL] Hang-up intent — saying goodbye")
+                user_hung_up = True
+                call_active  = False
+
+                # Cancel any in-progress TTS before playing goodbye
+                await cancel_tts()
+
+                # Goodbye in the language the caller was last speaking
+                goodbye_text = get_goodbye_message(detected_lang)
+                print(f"{call_tag} [CALL] Goodbye in '{detected_lang}': {goodbye_text}")
                 if stream_sid:
                     await mongodb.add_turn(stream_sid, "assistant", goodbye_text)
-                goodbye_task = asyncio.create_task(send_tts(websocket, stream_sid, goodbye_text))
+                    await broadcaster.broadcast_turn(stream_sid, "assistant", goodbye_text, _now_iso())
+                goodbye_task = asyncio.create_task(send_tts(websocket, stream_sid, goodbye_text, detected_lang))
                 try:
-                    await asyncio.wait_for(goodbye_task, timeout=8.0)
+                    await asyncio.wait_for(goodbye_task, timeout=10.0)
                 except Exception:
                     pass
                 return
@@ -431,23 +604,23 @@ async def handle_media_stream(websocket: WebSocket):
                 return
 
             # ── Hold message (fires while LLM+DB runs concurrently) ───────────
+            hold_task = None
             db_url = get_company_db_url(user_id) if user_id else None
-            if db_url and needs_db_lookup(user_text):
-                hold_msg  = random.choice(get_hold_messages(primary_language))
-                hold_task = asyncio.create_task(send_tts(websocket, stream_sid, hold_msg))
+            _db_needed = db_url and needs_db_lookup(user_text)
+            if db_url:
+                print(f"{call_tag} [DB]   URL found | needs_lookup={bool(_db_needed)}")
+            else:
+                print(f"{call_tag} [DB]   No companyDatabaseUrl configured for this user")
+            if _db_needed:
+                hold_msg  = random.choice(get_hold_messages(last_detected_lang or primary_language))
+                hold_task = asyncio.create_task(send_tts(websocket, stream_sid, hold_msg, last_detected_lang or primary_language))
                 if stream_sid:
                     await mongodb.add_turn(stream_sid, "assistant", hold_msg)
                     await broadcaster.broadcast_turn(stream_sid, "assistant", hold_msg, _now_iso())
 
-            # ── Language detection (same heuristic as graph.py route node) ─────
-            from brain.graph import _detect_active_language
-            detected_lang = _detect_active_language(
-                user_text, primary_language, secondary_language
-            )
-
             # ── History + language context log ────────────────────────────────
             hist_turns = len(conversation_history)
-            print(f"[CTX]  History: {hist_turns} turn(s)  |  "
+            print(f"{call_tag} [CTX]  History: {hist_turns} turn(s)  |  "
                   f"Detected lang: {detected_lang}  "
                   f"(primary={_ln(primary_language)}, secondary={_ln(secondary_language)})"
                   f"  AutoDetect: {auto_detect}")
@@ -471,22 +644,8 @@ async def handle_media_stream(websocket: WebSocket):
                     timeout=12.0,
                 )
             except asyncio.TimeoutError:
-                print("⏱  LLM timeout (12s) — using fallback")
-                _fallbacks = {
-                    "ur": "معاف کریں، مجھے تھوڑی دشواری ہو رہی ہے۔ کیا آپ دوبارہ بول سکتے ہیں؟",
-                    "hi": "माफ़ कीजिए, मुझे थोड़ी दिक्कत हो रही है। क्या आप दोबारा बोल सकते हैं?",
-                    "ar": "آسف، أواجه بعض الصعوبة. هل يمكنك التكرار من فضلك؟",
-                    "fr": "Désolé, j'ai un petit problème. Pouvez-vous répéter s'il vous plaît ?",
-                    "es": "Lo siento, tengo un pequeño problema. ¿Puede repetir, por favor?",
-                    "pt": "Desculpe, estou com um pequeno problema. Pode repetir, por favor?",
-                    "it": "Mi dispiace, ho un piccolo problema. Può ripetere, per favore?",
-                    "de": "Entschuldigung, ich habe ein kleines Problem. Können Sie das bitte wiederholen?",
-                }
-                from brain.localization import _normalize as _lang_norm
-                response_text = _fallbacks.get(
-                    _lang_norm(primary_language),
-                    "I'm sorry, I'm having a bit of trouble on my end. Could you repeat that?"
-                )
+                print(f"{call_tag} ⏱  LLM timeout (12s) — using fallback")
+                response_text = get_llm_timeout_message(detected_lang)
 
             llm_elapsed = time.monotonic() - t0
             llm_times.append(llm_elapsed)
@@ -509,7 +668,7 @@ async def handle_media_stream(websocket: WebSocket):
             if not call_active:
                 return
 
-            print(f"[LLM]  ({llm_elapsed:.2f}s) \"{response_text[:120]}{'...' if len(response_text) > 120 else ''}\"")
+            print(f"{call_tag} [LLM]  ({llm_elapsed:.2f}s) \"{response_text[:120]}{'...' if len(response_text) > 120 else ''}\"")
 
             # ── Cancel hold, then play real response ──────────────────────────
             if hold_task and not hold_task.done():
@@ -539,14 +698,12 @@ async def handle_media_stream(websocket: WebSocket):
                 await broadcaster.broadcast_turn(stream_sid, "assistant", response_text, _now_iso())
             total_turns += 1
 
-            tts_task = asyncio.create_task(send_tts(websocket, stream_sid, response_text))
-            # Turn summary printed after TTS first-frame lands (inside send_tts),
-            # so we log what we know now and TTS latency will appear on next line.
+            tts_task = asyncio.create_task(send_tts(websocket, stream_sid, response_text, detected_lang))
             turn_total = asr_elapsed + llm_elapsed
-            print(f"[TTS]  synthesizing...  |  turn so far: ASR {asr_elapsed:.2f}s + LLM {llm_elapsed:.2f}s = {turn_total:.2f}s")
+            print(f"{call_tag} [TTS]  synthesizing...  |  ASR {asr_elapsed:.2f}s + LLM {llm_elapsed:.2f}s = {turn_total:.2f}s")
 
             if should_end_call:
-                print("[CALL] Agent issued END_CALL — finishing TTS then closing")
+                print(f"{call_tag} [CALL] Agent issued END_CALL — finishing TTS then closing")
                 try:
                     await asyncio.wait_for(tts_task, timeout=12.0)
                 except Exception:
@@ -580,6 +737,7 @@ async def handle_media_stream(websocket: WebSocket):
                 contact_id     = custom.get("contact_id",     "")
                 contact_name   = custom.get("contact_name",   "")
                 agent_notes    = custom.get("agent_notes",    "")
+                csv_language   = custom.get("language",       "")   # outbound only
 
                 # Resolve business user from the called number
                 user_id = custom.get("user_id", "") or _resolve_user(neocall_number)
@@ -611,6 +769,34 @@ async def handle_media_stream(websocket: WebSocket):
                 audio_url          = ai_cfg["audio_url"]
                 ai_config          = ai_cfg.get("preferences", {})
 
+                # ── Outbound: determine greeting language from CSV ────────────
+                # The CSV language controls ONLY the greeting TTS voice/text.
+                # primary_language / secondary_language are kept as the business
+                # configured them — auto-detection across all subsequent turns
+                # uses those two values unchanged.
+                # Inbound calls are never affected — csv_language is always "".
+                greeting_language = primary_language   # default: greet in primary
+                if call_type == "outbound" and csv_language:
+                    csv_lang_code = _ln(csv_language)
+                    pri_code      = _ln(primary_language)
+                    sec_code      = _ln(secondary_language)
+                    if csv_lang_code == pri_code:
+                        greeting_language = primary_language   # no change needed
+                    elif csv_lang_code == sec_code:
+                        # Contact's CSV language matches the business secondary —
+                        # greet in that language, but keep primary/secondary intact
+                        # so auto-detect on subsequent turns covers both languages.
+                        greeting_language = secondary_language
+                        print(f"[CALL] CSV lang '{csv_language}' matched secondary — "
+                              f"greeting in {greeting_language} "
+                              f"(auto-detect: {pri_code}/{sec_code})")
+                    else:
+                        # CSV lang not in business config — fall back to primary.
+                        greeting_language = primary_language
+                        print(f"[CALL] [WARN] CSV lang '{csv_language}' not in business "
+                              f"config ({_ln(ai_cfg['primary_language'])}/{sec_code}) "
+                              f"— using primary for greeting")
+
                 # ── Write stream_sid to campaign contact if outbound ───────────
                 if campaign_id and contact_id:
                     try:
@@ -622,14 +808,53 @@ async def handle_media_stream(websocket: WebSocket):
                     except Exception as e:
                         print(f"[CALL] [WARN] Failed to save stream_sid: {e}")
 
+                # ── Voice clone pre-warm ──────────────────────────────────────
+                # If the business has a voice audio URL, trigger the ElevenLabs
+                # IVC clone NOW — before greeting TTS — so the first TTS call
+                # uses the cached voice_id and doesn't block inside the producer.
+                # Without this, the producer thread blocks for 10–30s on clone
+                # creation and the send_tts consumer times out at 5s.
+                if audio_url and user_id:
+                    print(f"[TTS]  Pre-warming voice clone for user {user_id[:8]}...")
+                    try:
+                        from brain.tts import _get_or_create_cloned_voice
+                        cloned = await asyncio.wait_for(
+                            asyncio.to_thread(_get_or_create_cloned_voice, user_id, audio_url),
+                            timeout=40.0,
+                        )
+                        if cloned:
+                            print(f"[TTS]  Voice clone ready: {cloned}")
+                        else:
+                            print(f"[TTS]  [WARN] Voice clone failed — using default voice")
+                            audio_url = ""   # clear so TTS falls back to default cleanly
+                    except asyncio.TimeoutError:
+                        print(f"[TTS]  [WARN] Voice clone timed out (40s) — using default voice")
+                        audio_url = ""
+                    except Exception as e:
+                        print(f"[TTS]  [WARN] Voice clone error: {e} — using default voice")
+                        audio_url = ""
+
                 # ── Greeting ──────────────────────────────────────────────────
                 company = await asyncio.to_thread(_fetch_company_name, neocall_number)
 
                 if call_type == "outbound" and contact_name:
-                    greeting = get_greeting(primary_language, contact_name, company)
+                    # Use greeting_language (from CSV) — NOT primary_language,
+                    # so the greeting is in the contact's expected language.
+                    greeting = get_greeting(greeting_language, contact_name, company)
                 else:
+                    # Inbound: use the business greetingMessage if set (always in
+                    # primary language as the business owner configured it).
                     custom_greeting = (ai_config.get("greetingMessage") or "").strip()
                     greeting = custom_greeting if custom_greeting else get_greeting(primary_language, "", company)
+
+                # ── Per-call log tag — makes concurrent call logs distinguishable ─
+                # Format: [OUT:Shamoon] or [IN:+92300...]
+                if call_type == "outbound":
+                    _tag_name = (contact_name or caller_number or "?")[:12]
+                    call_tag  = f"[OUT:{_tag_name}]"
+                else:
+                    _tag_num = (caller_number or "?")[-8:]
+                    call_tag = f"[IN:{_tag_num}]"
 
                 # ── Call connected banner ─────────────────────────────────────
                 call_label = (
@@ -638,19 +863,24 @@ async def handle_media_stream(websocket: WebSocket):
                     else f"INBOUND CALL — {caller_number or 'unknown'}"
                 )
                 print(_banner(call_label))
-                print(f"[CALL] Stream : {stream_sid}")
+                print(f"{call_tag} Stream : {stream_sid}")
                 if call_type == "outbound":
-                    print(f"[CALL] From   : {neocall_number}  |  To: {caller_number}")
+                    print(f"{call_tag} From   : {neocall_number}  |  To: {caller_number}")
                 else:
-                    print(f"[CALL] To     : {neocall_number}  |  From: {caller_number}")
-                print(f"[CALL] Lang   : {primary_language} / {secondary_language}"
+                    print(f"{call_tag} To     : {neocall_number}  |  From: {caller_number}")
+                print(f"{call_tag} Lang   : {primary_language} / {secondary_language}"
                       f"  |  AutoDetect: {auto_detect}"
                       f"  |  Voice: {'cloned' if audio_url else 'default'}")
                 if call_type == "outbound" and campaign_id:
-                    print(f"[CALL] Campaign: {campaign_id}  |  Contact: {contact_id}")
+                    print(f"{call_tag} Campaign: {campaign_id}  |  Contact: {contact_id}")
                     if agent_notes:
-                        print(f"[CALL] Notes  : {agent_notes[:120]}")
+                        print(f"{call_tag} Notes  : {agent_notes[:120]}")
                 print(_divider())
+
+                # silence_eligible_since stays None until send_tts() sets it
+                # in its finally block — so the window never starts before the
+                # greeting audio has actually finished playing.
+                silence_eligible_since = None
 
                 # Inject greeting into history so LLM knows it already greeted
                 # and the outbound agent won't re-introduce itself on every turn.
@@ -663,6 +893,67 @@ async def handle_media_stream(websocket: WebSocket):
                 # Small delay so Twilio's audio stream is fully established
                 await asyncio.sleep(0.3)
                 tts_task = asyncio.create_task(send_tts(websocket, stream_sid, greeting))
+
+                # ── Silence-check background task ─────────────────────────────
+                # Polls every 2s. If the user has been silent for CALLER_SILENCE_TIMEOUT
+                # seconds AND the agent is not currently speaking, fire an "anything else?"
+                # prompt once. If the user stays silent a second time after that prompt,
+                # the agent fires goodbye and ends the call.
+                async def _silence_checker():
+                    nonlocal silence_eligible_since, silence_prompt_fired
+                    nonlocal call_active, user_hung_up, tts_task, last_detected_lang
+
+                    while call_active:
+                        await asyncio.sleep(2)
+                        if not call_active:
+                            break
+
+                        # Window is only active when silence_eligible_since is not None.
+                        # It is set ONLY in send_tts() finally (TTS just finished).
+                        # It is cleared to None when user speaks (in process_speech)
+                        # or when TTS/processing starts again.
+                        if silence_eligible_since is None:
+                            continue
+                        if is_playing_tts or is_processing:
+                            silence_eligible_since = None
+                            continue
+
+                        silence_secs = time.monotonic() - silence_eligible_since
+                        if silence_secs < CALLER_SILENCE_TIMEOUT:
+                            continue
+
+                        # Use last language the caller spoke — falls back to primary
+                        _lang = last_detected_lang or _ln(primary_language)
+
+                        if not silence_prompt_fired:
+                            # First timeout: ask "anything else?"
+                            # Clear window — send_tts() will re-open it when prompt finishes.
+                            silence_eligible_since = None
+                            silence_prompt_fired   = True
+                            prompt_text = get_silence_prompt(_lang)
+                            print(f"{call_tag} [SILENCE] {silence_secs:.0f}s — asking if anything else")
+                            if stream_sid:
+                                await mongodb.add_turn(stream_sid, "assistant", prompt_text)
+                                await broadcaster.broadcast_turn(stream_sid, "assistant", prompt_text, _now_iso())
+                            conversation_history.append({"role": "assistant", "content": prompt_text})
+                            tts_task = asyncio.create_task(send_tts(websocket, stream_sid, prompt_text, _lang))
+                        else:
+                            # Second silence after "anything else?" — close the call
+                            print(f"{call_tag} [SILENCE] No response after prompt — closing call")
+                            call_active  = False
+                            user_hung_up = True
+                            close_text = get_closing_message(_lang)
+                            if stream_sid:
+                                await mongodb.add_turn(stream_sid, "assistant", close_text)
+                                await broadcaster.broadcast_turn(stream_sid, "assistant", close_text, _now_iso())
+                            close_task = asyncio.create_task(send_tts(websocket, stream_sid, close_text, _lang))
+                            try:
+                                await asyncio.wait_for(close_task, timeout=10.0)
+                            except Exception:
+                                pass
+                            break
+
+                asyncio.create_task(_silence_checker())
 
             elif event == "media" and stream_sid and call_active:
                 mulaw_audio = base64.b64decode(data["media"]["payload"])

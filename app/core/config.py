@@ -34,11 +34,17 @@ class Settings:
     # Toggle via THREAD_POOL_WORKERS in .env without touching code.
     THREAD_POOL_WORKERS: int = int(os.getenv("THREAD_POOL_WORKERS", "40"))
 
+    # ── Concurrency limits ────────────────────────────────────────
+    # Max simultaneous inbound calls accepted at once.
+    # Safe values: 5–15 for a single server with 40 thread workers.
+    # Each active call uses ~1 thread during speech turns (I/O-bound).
+    INBOUND_MAX_CONCURRENT: int = int(os.getenv("INBOUND_MAX_CONCURRENT", "10"))
+
     # ── VAD ───────────────────────────────────────────────────────
     VAD_AGGRESSIVENESS: int = int(os.getenv("VAD_AGGRESSIVENESS", 2))
-    SPEECH_THRESHOLD: int   = int(os.getenv("SPEECH_THRESHOLD", 5))
+    SPEECH_THRESHOLD: int   = int(os.getenv("SPEECH_THRESHOLD", 4))
     SILENCE_THRESHOLD: int  = int(os.getenv("SILENCE_THRESHOLD", 12))
-    MIN_SPEECH_FRAMES: int  = int(os.getenv("MIN_SPEECH_FRAMES", 8))
+    MIN_SPEECH_FRAMES: int  = int(os.getenv("MIN_SPEECH_FRAMES", 5))
     MAX_SPEECH_SECONDS: int = int(os.getenv("MAX_SPEECH_SECONDS", 15))
 
 

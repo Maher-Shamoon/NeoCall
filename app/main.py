@@ -59,8 +59,10 @@ async def lifespan(app: FastAPI):
     print("=" * 60)
     print(f"  {settings.APP_NAME}  v{settings.APP_VERSION}  —  startup")
     print("=" * 60)
-    print(f"[ OK ]  SYS | Thread pool: {workers} workers  "
-          f"(~{max(1, workers // 2)} concurrent calls)")
+    print(f"[ OK ]  SYS | Thread pool: {workers} workers")
+    from brain.outbound_campaign import MAX_CONCURRENT as _obd_max
+    print(f"[ OK ]  SYS | Inbound limit: {settings.INBOUND_MAX_CONCURRENT} concurrent"
+          f"  |  Outbound limit: {_obd_max} concurrent")
 
     t_total = _time.monotonic()
 
@@ -99,6 +101,15 @@ async def lifespan(app: FastAPI):
     finally:
         # ── Shutdown ──────────────────────────────────────────────────────────
         print("\n[STOP]  SYS | Shutting down...")
+
+        # Stop all running outbound campaigns and cancel their asyncio tasks
+        # BEFORE disconnecting MongoDB — campaigns need DB to write final status.
+        try:
+            from brain.outbound_campaign import shutdown_all_campaigns
+            await asyncio.wait_for(shutdown_all_campaigns(), timeout=5.0)
+        except Exception:
+            pass
+
         try:
             from brain.vectorstore import stop_poller
             stop_poller()
@@ -226,9 +237,19 @@ async def voice_outbound_status(request: Request):
 
 
 # ── WebSocket ──────────────────────────────────────────────────────────────────
+# Semaphore limiting simultaneous active calls (inbound + outbound combined).
+# Set INBOUND_MAX_CONCURRENT in .env. Twilio receives a 503 if at capacity.
+_inbound_sem = asyncio.Semaphore(settings.INBOUND_MAX_CONCURRENT)
+
+
 @app.websocket("/media")
 async def media_stream(websocket: WebSocket):
-    await handle_media_stream(websocket)
+    if not _inbound_sem.locked() or _inbound_sem._value > 0:
+        async with _inbound_sem:
+            await handle_media_stream(websocket)
+    else:
+        await websocket.accept()
+        await websocket.close(code=1013)  # 1013 = Try Again Later
 
 
 

@@ -7,7 +7,6 @@ import csv
 import time
 import asyncio
 import requests
-import threading
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from bson import ObjectId
@@ -16,12 +15,14 @@ from twilio.rest import Client as TwilioClient
 from twilio.base.exceptions import TwilioRestException
 
 # ── Config ─────────────────────────────────────────────────────────────────────
-MAX_CONCURRENT      = 3      # max simultaneous outbound calls
+MAX_CONCURRENT      = int(os.getenv("CAMPAIGN_MAX_CONCURRENT", "3"))  # set in .env
 CALL_TIMEOUT        = 30     # seconds Twilio waits for pickup
 RETRY_DELAYS        = [0, 2 * 3600, 4 * 3600]  # 0h, 2h, 4h between attempts
+MAX_ATTEMPTS_CAP    = 3      # hard cap on max_attempts from CSV
 DB_NAME             = "neocall"
 CAMPAIGN_FILES_COL  = "outboundcampaignfiles"
 CAMPAIGNS_COL       = "outboundcampaigns"
+CAMPAIGN_HISTORY_COL = "outboundcampaignhistories"
 USERS_COL           = "users"
 
 VALID_PURPOSES = {
@@ -36,6 +37,8 @@ _twilio_client = None
 
 # Active campaigns: campaignId → asyncio.Event (stop flag)
 _active_campaigns: dict[str, asyncio.Event] = {}
+# asyncio Tasks for each running _run_campaign coroutine — tracked so shutdown can cancel them
+_campaign_tasks: dict[str, asyncio.Task]    = {}
 _event_loop: asyncio.AbstractEventLoop      = None
 
 
@@ -119,9 +122,20 @@ def _validate_scheduled_time(raw: str, tz_str: str) -> tuple[bool, datetime | No
 
 
 def fetch_and_validate_csv(storage_url: str) -> tuple[list[dict], list[dict]]:
-    resp     = requests.get(storage_url, timeout=15)
+    resp = requests.get(storage_url, timeout=15)
     resp.raise_for_status()
-    raw_text = resp.content.decode("utf-8-sig")
+    raw_bytes = resp.content
+
+    # Try encodings in order: UTF-8 with BOM → UTF-8 → Windows-1252 → Latin-1
+    # Latin-1 never fails (every byte is valid) so it's the final fallback.
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            raw_text = raw_bytes.decode(enc)
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    else:
+        raw_text = raw_bytes.decode("latin-1")
     delim    = _detect_delimiter(raw_text)
     print(f"[CAMP] CSV delimiter: {repr(delim)}")
 
@@ -175,7 +189,7 @@ def fetch_and_validate_csv(storage_url: str) -> tuple[list[dict], list[dict]]:
             sched_utc = None
 
         try:
-            max_att = max(1, int(float(row.get("max_attempts", "1"))))
+            max_att = min(MAX_ATTEMPTS_CAP, max(1, int(float(row.get("max_attempts", "1")))))
         except Exception:
             errors.append("invalid_max_attempts")
             max_att = 1
@@ -219,16 +233,21 @@ def fetch_and_validate_csv(storage_url: str) -> tuple[list[dict], list[dict]]:
 
 # ── DB helpers ─────────────────────────────────────────────────────────────────
 def create_campaign_doc(file_id: str, user_id: str, business_number: str,
-                         valid: list, failed: list) -> str:
-    db  = _get_db()
+                         storage_url: str, valid: list, failed: list) -> str:
+    db    = _get_db()
+    total = len(valid) + len(failed)
+    # Pre-failed contacts count as already processed in progress
+    initial_progress = round((len(failed) / total) * 100) if total > 0 else 0
     doc = {
         "campaignFileId":  file_id,
+        "storageUrl":      storage_url,
         "userId":          user_id,
         "businessNumber":  business_number,
         "status":          "running",
-        "progress_pct":    0,
-        "total_contacts":  len(valid) + len(failed),
+        "progress_pct":    initial_progress,
+        "total_contacts":  total,
         "scheduled":       len(valid),
+        "rescheduled":     0,
         "completed":       0,
         "failed":          len(failed),
         "in_progress":     0,
@@ -260,7 +279,10 @@ def update_contact(campaign_id: str, contact_id: str, fields: dict):
 
 
 def recalculate_counts(campaign_id: str):
-    """Recount all contact statuses and update campaign-level fields."""
+    """
+    Recount all contact statuses and push every live field to DB in one atomic write.
+    Called after every contact state change so the frontend always sees current data.
+    """
     db  = _get_db()
     doc = db[CAMPAIGNS_COL].find_one(
         {"_id": ObjectId(campaign_id)},
@@ -269,19 +291,28 @@ def recalculate_counts(campaign_id: str):
     if not doc:
         return
 
-    contacts  = doc.get("contacts", [])
-    total     = doc["total_contacts"]
-    scheduled = sum(1 for c in contacts if c["status"] == "scheduled")
-    in_prog   = sum(1 for c in contacts if c["status"] == "in_progress")
-    completed = sum(1 for c in contacts if c["status"] == "completed")
-    failed    = sum(1 for c in contacts if c["status"] == "failed")
-    # progress = connected (completed) calls only, not failed attempts
-    progress  = round((completed / total) * 100) if total > 0 else 0
+    contacts    = doc.get("contacts", [])
+    total       = doc["total_contacts"]
+    scheduled   = sum(1 for c in contacts if c["status"] == "scheduled")
+    rescheduled = sum(1 for c in contacts if c["status"] == "rescheduled")
+    in_prog     = sum(1 for c in contacts if c["status"] == "in_progress")
+    completed   = sum(1 for c in contacts if c["status"] == "completed")
+    failed      = sum(1 for c in contacts if c["status"] == "failed")
+
+    # progress_pct = completed / total
+    # Reaches 100 only when every contact is completed (none scheduled/rescheduled/in_progress/failed)
+    if total > 0:
+        raw = round((completed / total) * 100)
+        all_done = (scheduled + rescheduled + in_prog + failed) == 0
+        progress = 100 if (raw == 100 and all_done) else min(raw, 99)
+    else:
+        progress = 0
 
     db[CAMPAIGNS_COL].update_one(
         {"_id": ObjectId(campaign_id)},
         {"$set": {
             "scheduled":    scheduled,
+            "rescheduled":  rescheduled,
             "in_progress":  in_prog,
             "completed":    completed,
             "failed":       failed,
@@ -290,61 +321,31 @@ def recalculate_counts(campaign_id: str):
     )
 
 
-# def finalize_campaign(campaign_id: str, campaign_file_id: str, stopped: bool = False):
-#     """Mark campaign done and reset file status."""
-#     db     = _get_db()
-#     status = "stopped" if stopped else "completed"
-#     db[CAMPAIGNS_COL].update_one(
-#         {"_id": ObjectId(campaign_id)},
-#         {"$set": {
-#             "status":       status,
-#             "ended_at":     _now_iso(),
-#             "progress_pct": 100,
-#         }}
-#     )
-#     # Reset file so it can be re-triggered
-#     db[CAMPAIGN_FILES_COL].update_one(
-#         {"_id": ObjectId(campaign_file_id)},
-#         {"$set": {"campaignStatus": "inactive"}}
-#     )
-#     print(f"{'🛑 Stopped' if stopped else '✅ Completed'}: campaign {campaign_id}")
-
-
 def finalize_campaign(campaign_id: str, campaign_file_id: str, stopped: bool = False):
+    """
+    Write terminal campaign status + ended_at in one DB write.
+    recalculate_counts owns progress_pct — we never override it here.
+    """
     db     = _get_db()
     status = "stopped" if stopped else "completed"
-
-    # If stopped — mark all remaining scheduled contacts as failed
-    if stopped:
-        db[CAMPAIGNS_COL].update_one(
-            {"_id": ObjectId(campaign_id)},
-            {"$set": {
-                "contacts.$[elem].status":         "failed",
-                "contacts.$[elem].failure_reason": "campaign_stopped",
-            }},
-            array_filters=[{"elem.status": {"$in": ["scheduled", "in_progress"]}}]
-        )
-        print(f"[CAMP] Marked remaining contacts failed (campaign_stopped)")
 
     db[CAMPAIGNS_COL].update_one(
         {"_id": ObjectId(campaign_id)},
         {"$set": {
-            "status":       status,
-            "ended_at":     _now_iso(),
-            "progress_pct": 100,
-            "scheduled":    0,
-            "in_progress":  0,
+            "status":      status,
+            "ended_at":    _now_iso(),
+            "in_progress": 0,       # guarantee no ghost in_progress on frontend
         }}
     )
     db[CAMPAIGN_FILES_COL].update_one(
         {"_id": ObjectId(campaign_file_id)},
         {"$set": {"campaignStatus": "inactive"}}
     )
-    width  = 60
+    width        = 60
     status_label = "STOPPED" if stopped else "COMPLETED"
-    label  = f"CAMPAIGN {status_label} — {campaign_id[:20]}"
-    inner  = f"  {label}  "
-    pad    = "═" * max(0, (width - len(inner)) // 2)
+    label        = f"CAMPAIGN {status_label} — {campaign_id[:20]}"
+    inner        = f"  {label}  "
+    pad          = "═" * max(0, (width - len(inner)) // 2)
     print(f"\n╔{'═' * (width - 2)}╗\n║{pad}{inner}{pad}║\n╚{'═' * (width - 2)}╝")
     print("─" * width)
 
@@ -352,7 +353,7 @@ def finalize_campaign(campaign_id: str, campaign_file_id: str, stopped: bool = F
 def check_and_finalize(campaign_id: str, campaign_file_id: str):
     """
     Called after every contact status update.
-    If no contacts are scheduled or in_progress → finalize.
+    If no contacts are scheduled, rescheduled, or in_progress → finalize.
     """
     db  = _get_db()
     doc = db[CAMPAIGNS_COL].find_one(
@@ -364,10 +365,44 @@ def check_and_finalize(campaign_id: str, campaign_file_id: str):
 
     contacts   = doc.get("contacts", [])
     still_open = any(
-        c["status"] in ("scheduled", "in_progress") for c in contacts
+        c["status"] in ("scheduled", "rescheduled", "in_progress")
+        for c in contacts
     )
     if not still_open:
         finalize_campaign(campaign_id, campaign_file_id)
+
+
+def _archive_campaign(campaign_id: str):
+    """
+    Move a campaign doc to outboundcampaignhistories.
+    Any remaining open contacts (scheduled/rescheduled/in_progress) are marked
+    failed with failure_reason="new_campaign_started".
+    Preserves ended_at if already set (e.g. stopped campaigns).
+    """
+    db  = _get_db()
+    try:
+        campaign_oid = ObjectId(campaign_id)
+    except Exception:
+        return
+    doc = db[CAMPAIGNS_COL].find_one({"_id": campaign_oid})
+    if not doc:
+        return
+
+    now = _now_iso()
+    contacts = doc.get("contacts", [])
+    for c in contacts:
+        if c["status"] in ("scheduled", "rescheduled", "in_progress"):
+            c["status"]         = "failed"
+            c["failure_reason"] = "new_campaign_started"
+
+    doc["contacts"]    = contacts
+    doc["status"]      = doc.get("status") if doc.get("status") in ("stopped", "completed") else "stopped"
+    doc["ended_at"]    = doc.get("ended_at") or now
+    doc["archived_at"] = now
+
+    db[CAMPAIGN_HISTORY_COL].insert_one(doc)
+    db[CAMPAIGNS_COL].delete_one({"_id": campaign_oid})
+    print(f"[CAMP] Archived campaign {campaign_id} → outboundcampaignhistories")
 
 
 # ── Outbound call + retry logic ────────────────────────────────────────────────
@@ -406,52 +441,69 @@ async def _call_with_retry(contact: dict, business_number: str,
     """
     Makes up to max_attempts calls for one contact.
     Retries on no-answer/busy/failed with delays: 0h → 2h → 4h.
-    Updates outboundcampaigns contact after EACH attempt result.
+    Contact status lifecycle: scheduled → in_progress → completed | rescheduled | failed
+
+    All PyMongo calls run in asyncio.to_thread so the event loop stays free
+    for other concurrent contact tasks while DB I/O is in progress.
     """
+    # Async wrappers so DB calls never block the event loop
+    async def _upd(fields: dict):
+        await asyncio.to_thread(update_contact, campaign_id, contact["contact_id"], fields)
+
+    async def _recalc():
+        await asyncio.to_thread(recalculate_counts, campaign_id)
+
+    async def _finalize():
+        await asyncio.to_thread(check_and_finalize, campaign_id, campaign_file_id)
+
+    async def _poll_status() -> str:
+        """Read current contact status from DB without blocking the loop."""
+        def _read():
+            db  = _get_db()
+            doc = db[CAMPAIGNS_COL].find_one(
+                {"_id": ObjectId(campaign_id),
+                 "contacts.contact_id": contact["contact_id"]},
+                {"contacts.$": 1}
+            )
+            if doc and doc.get("contacts"):
+                return doc["contacts"][0].get("status", "")
+            return ""
+        return await asyncio.to_thread(_read)
+
     max_att  = contact["max_attempts"]
     attempts = 0
 
     while attempts < max_att:
+        # ── Check stop before starting this attempt ────────────────────────
         if stop_event.is_set():
-            update_contact(campaign_id, contact["contact_id"], {
-                "status":         "failed",
-                "failure_reason": "campaign_stopped",
-            })
-            recalculate_counts(campaign_id)
+            await _recalc()
             return
 
-        # Wait before retry (first attempt: no wait)
+        # ── Wait before retry (first attempt: no wait) ─────────────────────
         if attempts > 0:
             delay = RETRY_DELAYS[min(attempts, len(RETRY_DELAYS) - 1)]
             print(f"[CAMP] Retry {attempts}/{max_att} for {contact['phone']} "
                   f"in {delay//3600}h")
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=float(delay))
-                # If we reach here, stop was triggered during wait
-                update_contact(campaign_id, contact["contact_id"], {
-                    "status":         "failed",
-                    "failure_reason": "campaign_stopped",
-                })
-                recalculate_counts(campaign_id)
+                await _recalc()
                 return
             except asyncio.TimeoutError:
-                pass   # delay elapsed — proceed with retry
+                pass
+
+            if stop_event.is_set():
+                await _recalc()
+                return
 
         attempts += 1
 
-        # Mark in_progress
-        update_contact(campaign_id, contact["contact_id"], {
-            "status":        "in_progress",
-            "called_at":     _now_iso(),
-            "attempts_made": attempts,
-        })
-        recalculate_counts(campaign_id)
+        # ── Mark in_progress ───────────────────────────────────────────────
+        await _upd({"status": "in_progress", "called_at": _now_iso(), "attempts_made": attempts})
+        await _recalc()
 
-        # Initiate Twilio call (sync SDK → run in thread)
-        webhook_url = _build_webhook_url(
-            campaign_id, contact, user_id, business_number
-        )
-        status_url = _build_status_url(campaign_id, contact["contact_id"])
+        # ── Initiate Twilio call ───────────────────────────────────────────
+        webhook_url = _build_webhook_url(campaign_id, contact, user_id, business_number)
+        status_url  = _build_status_url(campaign_id, contact["contact_id"])
 
         try:
             call = await asyncio.to_thread(
@@ -474,41 +526,48 @@ async def _call_with_retry(contact: dict, business_number: str,
                   f" ({contact['phone']})  attempt {attempts}/{max_att}"
                   f"  SID: {call.sid}")
 
-            # Save call_sid so status callback can find it
-            update_contact(campaign_id, contact["contact_id"], {
-                "call_sid": call.sid
-            })
+            await _upd({"call_sid": call.sid})
 
-            # ── Wait for status callback to mark completed/failed ──────────
-            # Poll DB every 5s for up to 5 minutes
-            max_wait = 300   # seconds
+            # ── Poll for terminal status (non-blocking) ────────────────────
+            TERMINAL = {"completed", "no_answer", "busy", "canceled", "failed"}
+            max_wait = 120
             waited   = 0
+            terminal_status = ""
+
             while waited < max_wait:
                 if stop_event.is_set():
+                    if attempts < max_att:
+                        await _upd({"status": "rescheduled",
+                                    "failure_reason": f"attempt_{attempts}_stopped"})
+                    await _recalc()
+                    return
+
+                await asyncio.sleep(3)   # reduced from 5s — catches callbacks faster
+                waited += 3
+
+                status = await _poll_status()
+                if status in TERMINAL:
+                    terminal_status = status
                     break
-                await asyncio.sleep(5)
-                waited += 5
+            else:
+                print(f"[CAMP] [WARN] No status callback for {contact['phone']} "
+                      f"(attempt {attempts}/{max_att}) — treating as no-answer")
 
-                db       = _get_db()
-                doc      = db[CAMPAIGNS_COL].find_one(
-                    {"_id": ObjectId(campaign_id),
-                     "contacts.contact_id": contact["contact_id"]},
-                    {"contacts.$": 1}
-                )
-                if doc:
-                    current = doc["contacts"][0]
-                    if current["status"] in ("completed", "failed"):
-                        # Status callback already updated it
-                        check_and_finalize(campaign_id, campaign_file_id)
-                        return
+            if terminal_status == "completed":
+                await _finalize()
+                return
 
-            # Timeout — status callback never came, mark failed
-            print(f"[CAMP] [WARN] No status callback for {contact['phone']} — marking failed")
-            update_contact(campaign_id, contact["contact_id"], {
-                "status":         "failed",
-                "failure_reason": "status_callback_timeout",
-            })
-            recalculate_counts(campaign_id)
+            # ── Not completed — decide retry or final fail ─────────────────
+            if attempts < max_att:
+                await _upd({"status": "rescheduled",
+                            "failure_reason": f"attempt_{attempts}_no_answer"})
+                await _recalc()
+            else:
+                await _upd({"status": "failed",
+                            "failure_reason": f"all_{max_att}_attempts_no_answer"})
+                await _recalc()
+                await _finalize()
+                return
 
         except TwilioRestException as e:
             reason = {
@@ -522,40 +581,33 @@ async def _call_with_retry(contact: dict, business_number: str,
 
             print(f"[CAMP] [ERR]  Twilio {e.code} for {contact['phone']}: {reason}")
 
-            
-            # In _call_with_retry, update non_retryable set:
             non_retryable = {
-                "invalid_number",
-                "number_not_allowed",
-                "number_does_not_exist",
-                "twilio_error_21219",   # ← ADD: not a mobile number
-                "twilio_error_21211",   # ← ADD: invalid number format
+                "invalid_number", "number_not_allowed",
+                "number_does_not_exist", "twilio_error_21219", "twilio_error_21211",
             }
             if reason in non_retryable:
-                update_contact(campaign_id, contact["contact_id"], {
-                    "status":         "failed",
-                    "failure_reason": reason,
-                })
-                recalculate_counts(campaign_id)
-                check_and_finalize(campaign_id, campaign_file_id)
+                await _upd({"status": "failed", "failure_reason": reason})
+                await _recalc()
+                await _finalize()
                 return
 
-            # Retryable — loop continues for next attempt
-            update_contact(campaign_id, contact["contact_id"], {
-                "status":         "scheduled",   # reset for retry
-                "failure_reason": f"attempt_{attempts}_failed: {reason}",
-            })
-            recalculate_counts(campaign_id)
+            if attempts < max_att:
+                await _upd({"status": "rescheduled",
+                            "failure_reason": f"attempt_{attempts}_failed: {reason}"})
+            else:
+                await _upd({"status": "failed",
+                            "failure_reason": f"attempt_{attempts}_failed: {reason}"})
+                await _recalc()
+                await _finalize()
+                return
+            await _recalc()
             continue
 
     # All attempts exhausted
     print(f"[CAMP] All {max_att} attempt(s) exhausted for {contact['phone']}")
-    update_contact(campaign_id, contact["contact_id"], {
-        "status":         "failed",
-        "failure_reason": f"all_{max_att}_attempts_exhausted",
-    })
-    recalculate_counts(campaign_id)
-    check_and_finalize(campaign_id, campaign_file_id)
+    await _upd({"status": "failed", "failure_reason": f"all_{max_att}_attempts_exhausted"})
+    await _recalc()
+    await _finalize()
 
 
 # ── Campaign runner ────────────────────────────────────────────────────────────
@@ -563,111 +615,203 @@ async def _run_campaign(campaign_id: str, campaign_file_id: str,
                          valid_contacts: list, business_number: str,
                          user_id: str, stop_event: asyncio.Event):
     """
-    Groups contacts by scheduled_time.
-    Each group runs concurrently (max MAX_CONCURRENT at once).
-    Each contact uses _call_with_retry for max_attempts logic.
+    Each contact runs as an independent asyncio task (true concurrency, max MAX_CONCURRENT
+    at a time via a semaphore). Contacts whose scheduled_ts is in the past fire immediately.
+    Contacts scheduled in the future wait until their time, independently of other contacts.
     """
-    from itertools import groupby
+    sem = asyncio.Semaphore(MAX_CONCURRENT)
 
-    sorted_contacts = sorted(
-        valid_contacts,
-        key=lambda c: c.get("scheduled_ts") or 0
-    )
-    groups = [
-        (ts, list(grp))
-        for ts, grp in groupby(
-            sorted_contacts, key=lambda c: c.get("scheduled_ts")
-        )
-    ]
-
-    print(f"[CAMP] Running: {len(sorted_contacts)} contacts in {len(groups)} time group(s)")
-
-    for ts, group in groups:
-        if stop_event.is_set():
-            break
-
-        # Wait until scheduled time
+    async def _run_one(contact: dict):
+        # Wait until scheduled time if it's in the future
+        ts = contact.get("scheduled_ts")
         if ts:
             wait_secs = ts - time.time()
             if wait_secs > 0:
-                print(f"[CAMP] Waiting {wait_secs:.0f}s for scheduled batch...")
+                print(f"[CAMP] Contact {contact['contact_id']} ({contact['first_name']}) "
+                      f"scheduled in {wait_secs:.0f}s")
                 try:
-                    await asyncio.wait_for(
-                        stop_event.wait(), timeout=wait_secs
-                    )
-                    break   # stopped during wait
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_secs)
+                    return   # stop fired during wait — leave status as-is
                 except asyncio.TimeoutError:
-                    pass
+                    pass   # time reached — proceed
 
-        # Process group in batches of MAX_CONCURRENT
-        for i in range(0, len(group), MAX_CONCURRENT):
-            if stop_event.is_set():
-                break
-            batch = group[i:i + MAX_CONCURRENT]
-            await asyncio.gather(*[
-                _call_with_retry(
-                    c, business_number, campaign_id,
-                    campaign_file_id, user_id, stop_event
-                )
-                for c in batch
-            ])
+        if stop_event.is_set():
+            return
 
-    # Cleanup
+        async with sem:
+            await _call_with_retry(
+                contact, business_number, campaign_id,
+                campaign_file_id, user_id, stop_event
+            )
+
+    print(f"[CAMP] Running: {len(valid_contacts)} contact(s) concurrently "
+          f"(max {MAX_CONCURRENT} at once)")
+
+    # Launch all contacts as independent tasks — they self-schedule
+    tasks = [asyncio.create_task(_run_one(c)) for c in valid_contacts]
+    await asyncio.gather(*tasks, return_exceptions=True)
+
     _active_campaigns.pop(campaign_id, None)
 
     if stop_event.is_set():
-        finalize_campaign(campaign_id, campaign_file_id, stopped=True)
+        await asyncio.to_thread(finalize_campaign, campaign_id, campaign_file_id, True)
     else:
-        check_and_finalize(campaign_id, campaign_file_id)
+        await asyncio.to_thread(check_and_finalize, campaign_id, campaign_file_id)
 
 
 # ── Public API (called from FastAPI routes) ────────────────────────────────────
 async def start_campaign(campaign_file_id: str, user_id: str) -> dict:
     """
-    Called by POST /api/start-call-campaign from frontend.
-    Returns campaign info dict.
+    One document per user in outboundcampaigns at all times.
+
+    Decision tree:
+      1. Load campaign file + user + ALL existing docs for this userId.
+      2. Find the doc that matches this campaignFileId (same CSV):
+         - status=running  → return early (already running)
+         - status=stopped  → resume (update in-place, re-run remaining contacts)
+         - status=completed → archive it, start fresh from same CSV
+      3. All OTHER docs for this userId (different campaignFileId) → archive them.
+         If any are running, signal their stop_event first.
+      4. Create new campaign doc and launch runner.
     """
-    db = _get_db()
 
-    cf = db[CAMPAIGN_FILES_COL].find_one({"_id": ObjectId(campaign_file_id)})
-    if not cf:
-        raise ValueError(f"Campaign file {campaign_file_id} not found")
+    def _load_prereqs():
+        db = _get_db()
+        try:
+            file_oid = ObjectId(campaign_file_id)
+        except Exception:
+            raise ValueError(f"Invalid campaignFileId: {campaign_file_id}")
 
-    if str(cf["userId"]) != user_id:
-        raise ValueError("Campaign file does not belong to this user")
+        cf = db[CAMPAIGN_FILES_COL].find_one({"_id": file_oid})
+        if not cf:
+            raise ValueError(f"Campaign file {campaign_file_id} not found")
 
-    user = db[USERS_COL].find_one(
-        {"_id": cf["userId"]}, {"neoCallPhoneNumber": 1}
-    )
-    if not user or not user.get("neoCallPhoneNumber"):
-        raise ValueError(f"No neoCallPhoneNumber for userId {user_id}")
+        if str(cf.get("userId", "")) != str(user_id):
+            raise ValueError("Campaign file does not belong to this user")
 
-    business_number = user["neoCallPhoneNumber"]
+        user = db[USERS_COL].find_one({"_id": cf["userId"]}, {"neoCallPhoneNumber": 1})
+        if not user or not user.get("neoCallPhoneNumber"):
+            raise ValueError(f"No neoCallPhoneNumber for userId {user_id}")
 
-    # Parse + validate CSV
-    valid, failed = fetch_and_validate_csv(cf["storageUrl"])
+        # Load ALL campaign docs for this user — we enforce single-doc invariant here
+        all_docs = list(db[CAMPAIGNS_COL].find({"userId": user_id}))
+        return cf, user["neoCallPhoneNumber"], cf["storageUrl"], all_docs
 
-    # Create campaign document
-    campaign_id = create_campaign_doc(
-        campaign_file_id, user_id, business_number, valid, failed
-    )
+    cf, business_number, storage_url, all_docs = await asyncio.to_thread(_load_prereqs)
 
-    # Update file status
-    db[CAMPAIGN_FILES_COL].update_one(
-        {"_id": cf["_id"]},
-        {"$set": {"campaignStatus": "active"}}
-    )
+    # Split docs: the one matching this campaignFileId vs all others
+    matching = [d for d in all_docs if str(d.get("campaignFileId", "")) == campaign_file_id]
+    others   = [d for d in all_docs if str(d.get("campaignFileId", "")) != campaign_file_id]
 
-    # Launch campaign as asyncio task
+    # ── Stop + archive all docs for other campaign files ──────────────────
+    for doc in others:
+        old_id = str(doc["_id"])
+        # If it's running in memory, signal stop first
+        if old_id in _active_campaigns:
+            _active_campaigns[old_id].set()
+            print(f"[CAMP] Stopping running campaign {old_id} — user switched to new CSV")
+        await asyncio.to_thread(_archive_campaign, old_id)
+
+    # ── Handle the matching doc (same campaignFileId) ─────────────────────
+    existing = matching[0] if matching else None
+
+    if existing:
+        existing_id     = str(existing["_id"])
+        existing_status = existing.get("status")
+        existing_url    = existing.get("storageUrl", "")
+
+        if existing_status == "running":
+            # Already running this exact campaign — don't restart
+            return {
+                "campaign_id":    existing_id,
+                "total_contacts": existing.get("total_contacts", 0),
+                "status":         "running",
+                "message":        "Campaign already running",
+            }
+
+        if existing_url != storage_url:
+            # Same campaignFileId but URL changed (file was re-uploaded) → archive
+            print(f"[CAMP] CSV re-uploaded — archiving campaign {existing_id}")
+            await asyncio.to_thread(_archive_campaign, existing_id)
+            # Fall through to create new
+
+        elif existing_status == "stopped":
+            # Resume: same CSV, previously stopped
+            print(f"[CAMP] Resuming stopped campaign {existing_id}")
+            campaign_id = existing_id
+
+            contacts_to_run = [
+                c for c in existing.get("contacts", [])
+                if c["status"] in ("scheduled", "rescheduled")
+            ]
+
+            if not contacts_to_run:
+                return {
+                    "campaign_id":    campaign_id,
+                    "total_contacts": existing.get("total_contacts", 0),
+                    "status":         "completed",
+                    "message":        "No contacts left to call",
+                }
+
+            def _resume_update():
+                db = _get_db()
+                db[CAMPAIGNS_COL].update_one(
+                    {"_id": ObjectId(campaign_id)},
+                    {"$set": {"status": "running", "ended_at": None}}
+                )
+                db[CAMPAIGN_FILES_COL].update_one(
+                    {"_id": cf["_id"]},
+                    {"$set": {"campaignStatus": "active"}}
+                )
+            await asyncio.to_thread(_resume_update)
+
+            stop_event = asyncio.Event()
+            _active_campaigns[campaign_id] = stop_event
+            task = asyncio.create_task(
+                _run_campaign(campaign_id, campaign_file_id,
+                              contacts_to_run, business_number, user_id, stop_event)
+            )
+            _campaign_tasks[campaign_id] = task
+            task.add_done_callback(lambda _: _campaign_tasks.pop(campaign_id, None))
+
+            return {
+                "campaign_id":    campaign_id,
+                "total_contacts": existing.get("total_contacts", 0),
+                "resuming":       len(contacts_to_run),
+                "status":         "running",
+                "message":        f"Campaign resumed with {len(contacts_to_run)} contact(s)",
+            }
+
+        else:
+            # Same CSV, completed — archive it and start fresh
+            print(f"[CAMP] Re-starting completed campaign {existing_id} — archiving first")
+            await asyncio.to_thread(_archive_campaign, existing_id)
+            # Fall through to create new
+
+    # ── Create new campaign doc ────────────────────────────────────────────
+    valid, failed = await asyncio.to_thread(fetch_and_validate_csv, storage_url)
+
+    def _create_and_activate():
+        cid = create_campaign_doc(
+            campaign_file_id, user_id, business_number, storage_url, valid, failed
+        )
+        db = _get_db()
+        db[CAMPAIGN_FILES_COL].update_one(
+            {"_id": cf["_id"]},
+            {"$set": {"campaignStatus": "active"}}
+        )
+        return cid
+
+    campaign_id = await asyncio.to_thread(_create_and_activate)
+
     stop_event = asyncio.Event()
     _active_campaigns[campaign_id] = stop_event
-
-    asyncio.create_task(
-        _run_campaign(
-            campaign_id, campaign_file_id,
-            valid, business_number, user_id, stop_event
-        )
+    task = asyncio.create_task(
+        _run_campaign(campaign_id, campaign_file_id,
+                      valid, business_number, user_id, stop_event)
     )
+    _campaign_tasks[campaign_id] = task
+    task.add_done_callback(lambda _: _campaign_tasks.pop(campaign_id, None))
 
     return {
         "campaign_id":    campaign_id,
@@ -679,13 +823,50 @@ async def start_campaign(campaign_file_id: str, user_id: str) -> dict:
 
 
 async def stop_campaign(campaign_id: str) -> dict:
-    """Called by POST /api/stop-call-campaign from frontend."""
-    if campaign_id not in _active_campaigns:
-        # Already done or doesn't exist
-        return {"campaign_id": campaign_id, "status": "not_running"}
+    """
+    Called by POST /api/stop-call-campaign from frontend.
+    Immediately updates DB status to stopped + marks any in_progress as rescheduled.
+    """
+    try:
+        campaign_oid = ObjectId(campaign_id)
+    except Exception:
+        raise ValueError(f"Invalid campaignId: {campaign_id}")
 
-    _active_campaigns[campaign_id].set()
-    return {"campaign_id": campaign_id, "status": "stopping"}
+    def _do_stop():
+        db = _get_db()
+        db[CAMPAIGNS_COL].update_one(
+            {"_id": campaign_oid, "status": "running"},
+            {"$set": {"status": "stopped", "ended_at": _now_iso()}}
+        )
+        db[CAMPAIGNS_COL].update_one(
+            {"_id": campaign_oid},
+            {"$set": {
+                "contacts.$[elem].status":         "rescheduled",
+                "contacts.$[elem].failure_reason": "campaign_stopped_mid_call",
+            }},
+            array_filters=[{"elem.status": "in_progress"}]
+        )
+        recalculate_counts(campaign_id)
+
+    await asyncio.to_thread(_do_stop)
+
+    # Signal the async runner to stop
+    if campaign_id in _active_campaigns:
+        _active_campaigns[campaign_id].set()
+
+    return {"campaign_id": campaign_id, "status": "stopped"}
+
+
+def _get_campaign_file_id(campaign_id: str) -> str:
+    """Look up campaignFileId for a given campaign _id."""
+    try:
+        db  = _get_db()
+        doc = db[CAMPAIGNS_COL].find_one(
+            {"_id": ObjectId(campaign_id)}, {"campaignFileId": 1}
+        )
+        return str(doc["campaignFileId"]) if doc else ""
+    except Exception:
+        return ""
 
 
 def handle_status_callback(campaign_id: str, contact_id: str,
@@ -693,31 +874,53 @@ def handle_status_callback(campaign_id: str, contact_id: str,
                             stream_sid: str = None):
     """
     Called from /voice-outbound-status webhook (sync, runs in thread).
-    Updates contact status based on Twilio's final call status.
+    Writes terminal call statuses so the poll loop in _call_with_retry can exit
+    immediately rather than waiting for the full timeout.
+
+    Terminal statuses handled:
+      completed → contact picked up and call finished
+      no-answer / busy / canceled → contact did not pick up
+      failed → Twilio-level failure (network/number error)
+
+    NOTE: we only signal the poll loop here. Retry/finalize decisions are made
+    exclusively inside _call_with_retry — never here.
     """
     if not campaign_id or not contact_id:
         return
 
+    # Map Twilio status → our internal status (underscores, not hyphens)
     status_map = {
         "completed": "completed",
-        "no-answer": "failed",
-        "busy":      "failed",
+        "no-answer": "no_answer",
+        "busy":      "busy",
+        "canceled":  "canceled",
         "failed":    "failed",
-        "canceled":  "failed",
     }
+    internal_status = status_map.get(call_status)
+    if not internal_status:
+        return   # initiated / ringing / in-progress — not terminal, ignore
 
-    new_status = status_map.get(call_status)
-    if not new_status:
-        return   # in-progress, ringing etc — ignore
+    # Only update if the contact is currently in_progress for this call_sid.
+    # Prevents late Twilio callbacks from overwriting rescheduled/failed status
+    # that _call_with_retry already set after the poll loop exited.
+    db  = _get_db()
+    doc = db[CAMPAIGNS_COL].find_one(
+        {"_id": ObjectId(campaign_id), "contacts.contact_id": contact_id},
+        {"contacts.$": 1}
+    )
+    if not doc or not doc.get("contacts"):
+        return
 
-    failure_reason = None
-    if new_status == "failed":
-        failure_reason = call_status.replace("-", "_")
+    current = doc["contacts"][0]
+    # Accept the callback only when the contact is actively in_progress.
+    # Stale callbacks (arriving after retry logic already moved the contact
+    # to rescheduled/failed) are silently dropped.
+    if current.get("status") != "in_progress":
+        print(f"[CAMP] Status callback ignored (contact {contact_id} is "
+              f"'{current.get('status')}', not in_progress) — SID: {call_sid}")
+        return
 
-    fields = {
-        "status":         new_status,
-        "failure_reason": failure_reason,
-    }
+    fields = {"status": internal_status}
     if call_sid:
         fields["call_sid"] = call_sid
     if stream_sid:
@@ -725,7 +928,41 @@ def handle_status_callback(campaign_id: str, contact_id: str,
 
     update_contact(campaign_id, contact_id, fields)
     recalculate_counts(campaign_id)
-    print(f"[CAMP] Contact {contact_id} → {new_status}  SID: {call_sid}")
+    print(f"[CAMP] Status callback: contact {contact_id} → {internal_status}  SID: {call_sid}")
+
+    # After writing completed status, check if all contacts are now terminal.
+    # This catches the case where _call_with_retry is still in a retry-wait loop
+    # but all contacts have actually finished — finalize immediately.
+    if internal_status == "completed":
+        check_and_finalize(campaign_id, _get_campaign_file_id(campaign_id))
+
+
+async def shutdown_all_campaigns():
+    """
+    Called from lifespan shutdown (Ctrl+C / server stop).
+    Signals all running campaigns to stop, then cancels their asyncio Tasks
+    so the event loop can exit cleanly without hanging.
+    """
+    if not _active_campaigns and not _campaign_tasks:
+        return
+
+    count = len(_active_campaigns)
+    print(f"[STOP]  CAMP | Stopping {count} running campaign(s)...")
+
+    # Signal all stop_events so _call_with_retry exits its loops quickly
+    for ev in list(_active_campaigns.values()):
+        ev.set()
+
+    # Cancel all tasks and wait briefly for them to finish
+    tasks = list(_campaign_tasks.values())
+    if tasks:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    _active_campaigns.clear()
+    _campaign_tasks.clear()
+    print(f"[STOP]  CAMP | All campaigns stopped")
 
 
 def start_campaign_poller(loop: asyncio.AbstractEventLoop):

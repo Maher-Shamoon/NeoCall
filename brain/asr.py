@@ -1,10 +1,11 @@
 # brain/asr.py
 """
-ASR: Deepgram nova-2 (batch / pre-recorded endpoint)
+ASR: Deepgram nova-2 / nova-3 (batch / pre-recorded endpoint)
+- Model selected automatically per language:
+    nova-3: languages not supported by nova-2 (Urdu, Bengali, Tamil, etc.)
+    nova-2: all other supported languages (English, Hindi, Arabic, French, etc.)
 - SDK: deepgram-sdk v7+
 - Stateless HTTP — thread-safe for concurrent calls, no pool needed
-- warmup() kept for startup compatibility
-- Same external call signature as the previous faster-whisper implementation
 """
 
 import io
@@ -25,24 +26,51 @@ def _env(key: str, default: str = "") -> str:
 
 
 TWILIO_SR  = 8_000
-TARGET_SR  = 16_000   # Deepgram nova-2 works best at 16 kHz
+TARGET_SR  = 16_000   # Deepgram works best at 16 kHz
 
-_DG_LANG_CODES = frozenset({
-    "af", "ar", "bg", "ca", "cs", "cy", "da", "de", "el", "en", "eo", "es",
-    "et", "eu", "fa", "fi", "fr", "gl", "gu", "he", "hi", "hr", "hu", "hy",
-    "id", "it", "ja", "ka", "kk", "km", "kn", "ko", "lb", "lt", "lv", "mk",
-    "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl", "no", "oc", "pa", "pl",
-    "ps", "pt", "ro", "ru", "sk", "sl", "sq", "sr", "su", "sv", "sw", "ta",
-    "te", "tg", "th", "tl", "tr", "uk", "ur", "uz", "vi", "yi", "zh",
+# Languages supported ONLY by nova-3 (nova-2 returns 400 for these)
+# Source: https://developers.deepgram.com/docs/models-languages-overview
+_NOVA3_ONLY_LANGS = frozenset({
+    "ur",   # Urdu
+    "bn",   # Bengali
+    "gu",   # Gujarati
+    "mr",   # Marathi
+    "ta",   # Tamil
+    "te",   # Telugu
+    "kn",   # Kannada
+    "tl",   # Tagalog / Filipino
+    "bs",   # Bosnian
+    "hr",   # Croatian
+    "sr",   # Serbian
+    "sl",   # Slovenian
+    "mk",   # Macedonian
+    "be",   # Belarusian
+    "he",   # Hebrew
+    "fa",   # Persian / Farsi
 })
 
-# nova-2 rejects these language codes on lower tiers — pass None for auto-detect instead
-_NOVA2_UNSUPPORTED_LANGS = frozenset({"ur"})
+# All languages valid for Deepgram (nova-2 + nova-3 combined)
+_DG_LANG_CODES = frozenset({
+    # nova-2 languages
+    "ar", "bg", "ca", "zh", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+    "el", "hi", "hu", "id", "it", "ja", "ko", "lv", "lt", "ms", "no",
+    "pl", "pt", "ro", "ru", "sk", "es", "sv", "th", "tr", "uk", "vi",
+    # nova-3 additions
+    "ur", "bn", "gu", "mr", "ta", "te", "kn", "tl",
+    "bs", "hr", "sr", "sl", "mk", "be", "he", "fa",
+})
 
 _LANG_NAME_TO_CODE = {
-    "english": "en", "french": "fr", "arabic": "ar", "urdu": "ur",
-    "hindi": "hi", "spanish": "es", "german": "de", "chinese": "zh",
-    "mandarin": "zh", "japanese": "ja", "portuguese": "pt", "italian": "it",
+    "english":    "en", "french":     "fr", "arabic":     "ar",
+    "urdu":       "ur", "hindi":      "hi", "spanish":    "es",
+    "german":     "de", "chinese":    "zh", "mandarin":   "zh",
+    "japanese":   "ja", "portuguese": "pt", "italian":    "it",
+    "bengali":    "bn", "gujarati":   "gu", "marathi":    "mr",
+    "tamil":      "ta", "telugu":     "te", "kannada":    "kn",
+    "tagalog":    "tl", "filipino":   "tl", "bosnian":    "bs",
+    "croatian":   "hr", "serbian":    "sr", "slovenian":  "sl",
+    "macedonian": "mk", "belarusian": "be", "hebrew":     "he",
+    "persian":    "fa", "farsi":      "fa",
 }
 
 
@@ -85,11 +113,20 @@ def _to_wav_bytes(audio_f32: np.ndarray, sr: int) -> bytes:
     return buf.getvalue()
 
 
-_warmup_done = False
+_warmup_done   = False
+_dg_client     = None   # reused across calls — avoids rebuilding httpx client per request
+
+
+def _get_dg_client():
+    global _dg_client
+    if _dg_client is None:
+        from deepgram import DeepgramClient
+        _dg_client = DeepgramClient(api_key=_env("DEEPGRAM_API_KEY"))
+    return _dg_client
 
 
 def warmup():
-    """Validate Deepgram SDK + API key. No-op after first call."""
+    """Pre-build the Deepgram client + validate API key. No-op after first call."""
     global _warmup_done
     if _warmup_done:
         return
@@ -98,8 +135,7 @@ def warmup():
         print("[WARN]  ASR | DEEPGRAM_API_KEY not set — ASR will fail on calls")
     else:
         try:
-            from deepgram import DeepgramClient  # noqa: F401
-            # already logged with timing by model_manager
+            _get_dg_client()
         except ImportError:
             print("[FAIL]  ASR | deepgram-sdk not installed — run: pip install deepgram-sdk")
     _warmup_done = True
@@ -122,11 +158,6 @@ def transcribe_audio(
     Must be sync — called via asyncio.to_thread().
     Thread-safe: no shared mutable state.
     """
-    api_key = _env("DEEPGRAM_API_KEY")
-    if not api_key:
-        log.error("DEEPGRAM_API_KEY not set")
-        return ""
-
     # ── Normalise to float32 ───────────────────────────────────────────────────
     if isinstance(audio_input, (bytes, bytearray)):
         if is_mulaw:
@@ -150,18 +181,14 @@ def transcribe_audio(
     wav_bytes  = _to_wav_bytes(audio_f32, TARGET_SR)
 
     # ── Deepgram v7 batch transcription ───────────────────────────────────────
-    # API path: client.listen.v1.media.transcribe_file(request=<bytes>, ...)
     try:
-        from deepgram import DeepgramClient
-
-        client = DeepgramClient(api_key=api_key)
+        client = _get_dg_client()
         lang   = _normalize_language(language)
-        if lang in _NOVA2_UNSUPPORTED_LANGS:
-            lang = None   # nova-2 rejects "ur" on lower tiers — fall back to auto-detect
+        model  = "nova-3" if lang in _NOVA3_ONLY_LANGS else "nova-2"
 
         response = client.listen.v1.media.transcribe_file(
             request=wav_bytes,
-            model="nova-2",
+            model=model,
             smart_format=True,
             punctuate=True,
             language=lang,        # None → Deepgram auto-detects

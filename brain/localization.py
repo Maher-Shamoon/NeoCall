@@ -63,6 +63,76 @@ HOLD_MESSAGES: dict[str, List[str]] = {
     ],
 }
 
+SILENCE_PROMPTS: dict[str, str] = {
+    "en": "Is there anything else I can help you with?",
+    "ur": "کیا آپ کو کسی اور چیز میں مدد چاہیے؟",
+    "hi": "क्या मैं आपकी और कोई मदद कर सकता हूँ?",
+    "ar": "هل هناك أي شيء آخر يمكنني مساعدتك به؟",
+    "fr": "Y a-t-il autre chose que je puisse faire pour vous ?",
+    "es": "¿Hay algo más en lo que pueda ayudarle?",
+    "de": "Kann ich Ihnen noch bei etwas helfen?",
+    "pt": "Há mais alguma coisa em que eu possa ajudar?",
+    "it": "C'è qualcos'altro in cui posso aiutarla?",
+    "zh": "还有什么我可以帮您的吗？",
+    "ja": "他に何かお手伝いできることはありますか？",
+}
+
+CLOSING_MESSAGES: dict[str, str] = {
+    "en": "Alright, thank you for your time. Have a great day! Goodbye.",
+    "ur": "ٹھیک ہے، آپ کا شکریہ۔ اللہ حافظ۔",
+    "hi": "ठीक है, आपका समय देने के लिए शुक्रिया। अलविदा।",
+    "ar": "حسناً، شكراً لوقتك. إلى اللقاء.",
+    "fr": "Très bien, merci pour votre temps. Au revoir !",
+    "es": "Muy bien, gracias por su tiempo. ¡Hasta luego!",
+    "de": "Gut, danke für Ihre Zeit. Auf Wiedersehen!",
+    "pt": "Certo, obrigado pelo seu tempo. Até logo!",
+    "it": "Va bene, grazie per il suo tempo. Arrivederci!",
+    "zh": "好的，感谢您的时间。再见！",
+    "ja": "ありがとうございました。またいつでもどうぞ。さようなら。",
+}
+
+GOODBYE_MESSAGES: dict[str, str] = {
+    "en": "Thank you for your time! Goodbye.",
+    "ur": "آپ کا شکریہ! خدا حافظ۔",
+    "hi": "आपका समय देने के लिए धन्यवाद! अलविदा।",
+    "ar": "شكراً لوقتك! مع السلامة.",
+    "fr": "Merci pour votre temps ! Au revoir.",
+    "es": "¡Gracias por su tiempo! Adiós.",
+    "de": "Danke für Ihre Zeit! Auf Wiedersehen.",
+    "pt": "Obrigado pelo seu tempo! Até logo.",
+    "it": "Grazie per il suo tempo! Arrivederci.",
+    "zh": "感谢您的时间！再见。",
+    "ja": "お時間をいただきありがとうございました！さようなら。",
+}
+
+REPEAT_WARN_MESSAGES: dict[str, str] = {
+    "en": "It seems we're going in circles. Thank you for calling. Goodbye!",
+    "ur": "لگتا ہے ہم بار بار وہی بات کر رہے ہیں۔ آپ کا شکریہ! خدا حافظ۔",
+    "hi": "लगता है हम वही बात दोहरा रहे हैं। कॉल के लिए धन्यवाद! अलविदा।",
+    "ar": "يبدو أننا ندور في حلقة. شكراً لاتصالك. مع السلامة.",
+    "fr": "Il semble que nous tournions en rond. Merci pour votre appel. Au revoir !",
+    "es": "Parece que estamos en un ciclo. Gracias por llamar. ¡Adiós!",
+    "de": "Es scheint, wir drehen uns im Kreis. Danke für Ihren Anruf. Auf Wiedersehen!",
+    "pt": "Parece que estamos em círculos. Obrigado pela ligação. Até logo!",
+    "it": "Sembra che stiamo girando in tondo. Grazie per aver chiamato. Arrivederci!",
+    "zh": "看来我们在兜圈子。感谢您的来电。再见！",
+    "ja": "同じことが繰り返されているようです。お電話ありがとうございました。さようなら！",
+}
+
+LLM_TIMEOUT_MESSAGES: dict[str, str] = {
+    "en": "I'm sorry, I'm having a bit of trouble on my end. Could you repeat that?",
+    "ur": "معاف کریں، مجھے تھوڑی دشواری ہو رہی ہے۔ کیا آپ دوبارہ بول سکتے ہیں؟",
+    "hi": "माफ़ कीजिए, मुझे थोड़ी दिक्कत हो रही है। क्या आप दोबारा बोल सकते हैं?",
+    "ar": "آسف، أواجه بعض الصعوبة. هل يمكنك التكرار من فضلك؟",
+    "fr": "Désolé, j'ai un petit problème. Pouvez-vous répéter s'il vous plaît ?",
+    "es": "Lo siento, tengo un pequeño problema. ¿Puede repetir, por favor?",
+    "de": "Entschuldigung, ich habe ein kleines Problem. Können Sie das bitte wiederholen?",
+    "pt": "Desculpe, estou com um pequeno problema. Pode repetir, por favor?",
+    "it": "Mi dispiace, ho un piccolo problema. Può ripetere, per favore?",
+    "zh": "抱歉，我遇到了一点问题。您能再说一遍吗？",
+    "ja": "申し訳ありません、少し問題が発生しました。もう一度おっしゃっていただけますか？",
+}
+
 GREETINGS: dict[str, str] = {
     "en": "Hello {name}, I'm calling on behalf of {company}. How are you doing today?",
     "ur": "السلام علیکم {name}، میں {company} کی طرف سے کال کر رہا ہوں۔ آپ کیسے ہیں آج؟",
@@ -101,25 +171,47 @@ UNKNOWN_NUMBER: dict[str, str] = {
 
 # Canonical lang code → display name (for LLM prompt building)
 LANG_NAMES: dict[str, str] = {
-    "en": "English", "ur": "Urdu", "hi": "Hindi", "ar": "Arabic",
-    "fr": "French",  "es": "Spanish", "pt": "Portuguese", "it": "Italian",
-    "de": "German",  "zh": "Chinese", "ja": "Japanese",
+    # nova-2
+    "en": "English",    "ar": "Arabic",     "hi": "Hindi",
+    "ur": "Urdu",       "fr": "French",     "es": "Spanish",
+    "pt": "Portuguese", "it": "Italian",    "de": "German",
+    "zh": "Chinese",    "ja": "Japanese",   "ko": "Korean",
+    "ru": "Russian",    "tr": "Turkish",    "nl": "Dutch",
+    "pl": "Polish",     "sv": "Swedish",    "da": "Danish",
+    "no": "Norwegian",  "fi": "Finnish",    "vi": "Vietnamese",
+    "th": "Thai",       "id": "Indonesian", "ms": "Malay",
+    "uk": "Ukrainian",  "ro": "Romanian",   "cs": "Czech",
+    "sk": "Slovak",     "hu": "Hungarian",  "bg": "Bulgarian",
+    "el": "Greek",      "ca": "Catalan",    "et": "Estonian",
+    "lv": "Latvian",    "lt": "Lithuanian",
+    # nova-3 only
+    "bn": "Bengali",    "gu": "Gujarati",   "mr": "Marathi",
+    "ta": "Tamil",      "te": "Telugu",     "kn": "Kannada",
+    "tl": "Tagalog",    "fa": "Persian",    "he": "Hebrew",
+    "bs": "Bosnian",    "hr": "Croatian",   "sr": "Serbian",
+    "sl": "Slovenian",  "mk": "Macedonian", "be": "Belarusian",
 }
 
 # Full name / alias → canonical code
 _LANG_ALIASES: dict[str, str] = {
-    "english":    "en",
-    "urdu":       "ur",
-    "hindi":      "hi",
-    "arabic":     "ar",
-    "french":     "fr",
-    "spanish":    "es",
-    "portuguese": "pt",
-    "italian":    "it",
-    "german":     "de",
-    "chinese":    "zh",
-    "mandarin":   "zh",
-    "japanese":   "ja",
+    "english":    "en", "arabic":     "ar", "hindi":      "hi",
+    "urdu":       "ur", "french":     "fr", "spanish":    "es",
+    "portuguese": "pt", "italian":    "it", "german":     "de",
+    "chinese":    "zh", "mandarin":   "zh", "japanese":   "ja",
+    "korean":     "ko", "russian":    "ru", "turkish":    "tr",
+    "dutch":      "nl", "polish":     "pl", "swedish":    "sv",
+    "danish":     "da", "norwegian":  "no", "finnish":    "fi",
+    "vietnamese": "vi", "thai":       "th", "indonesian": "id",
+    "malay":      "ms", "ukrainian":  "uk", "romanian":   "ro",
+    "czech":      "cs", "slovak":     "sk", "hungarian":  "hu",
+    "bulgarian":  "bg", "greek":      "el", "catalan":    "ca",
+    "estonian":   "et", "latvian":    "lv", "lithuanian": "lt",
+    "bengali":    "bn", "gujarati":   "gu", "marathi":    "mr",
+    "tamil":      "ta", "telugu":     "te", "kannada":    "kn",
+    "tagalog":    "tl", "filipino":   "tl", "persian":    "fa",
+    "farsi":      "fa", "hebrew":     "he", "bosnian":    "bs",
+    "croatian":   "hr", "serbian":    "sr", "slovenian":  "sl",
+    "macedonian": "mk", "belarusian": "be",
     "none":       "en",   # secondaryLanguage: "None" → fall back to primary
     "":           "en",
 }
@@ -156,3 +248,26 @@ def get_greeting(language: str, name: str, company: str) -> str:
 
 def get_unknown_number_message(language: str = "en") -> str:
     return UNKNOWN_NUMBER.get(_normalize(language), UNKNOWN_NUMBER["en"])
+
+
+def get_silence_prompt(language: str) -> str:
+    return SILENCE_PROMPTS.get(_normalize(language), SILENCE_PROMPTS["en"])
+
+
+def get_closing_message(language: str) -> str:
+    return CLOSING_MESSAGES.get(_normalize(language), CLOSING_MESSAGES["en"])
+
+
+def get_goodbye_message(language: str) -> str:
+    return GOODBYE_MESSAGES.get(_normalize(language), GOODBYE_MESSAGES["en"])
+
+
+def get_repeat_warn_message(language: str) -> str:
+    return REPEAT_WARN_MESSAGES.get(_normalize(language), REPEAT_WARN_MESSAGES["en"])
+
+
+def get_llm_timeout_message(language: str) -> str:
+    return LLM_TIMEOUT_MESSAGES.get(_normalize(language), LLM_TIMEOUT_MESSAGES["en"])
+
+
+# [idle,running,stopped,completed]

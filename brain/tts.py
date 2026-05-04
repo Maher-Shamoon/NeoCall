@@ -69,7 +69,15 @@ _clone_lock = threading.Lock()
 
 
 def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
-    """Return cached IVC voice_id or create one from audio_url. Thread-safe."""
+    """
+    Return a cached IVC voice_id or create one from audio_url. Thread-safe.
+
+    Strategy:
+      1. Check in-process memory cache (zero latency).
+      2. Check ElevenLabs for an existing voice named neocall_<user_id>
+         (survives server restarts, avoids creating duplicate clones).
+      3. Download audio from audio_url and create a new IVC clone.
+    """
     if not user_id or not audio_url:
         return None
     if user_id in _voice_clone_cache:
@@ -85,6 +93,22 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
             return None
 
         try:
+            client    = _get_el_client()
+            voice_name = f"neocall_{user_id}"
+
+            # ── Step 1: Check if clone already exists on ElevenLabs ───────────
+            # Avoids creating a new clone on every server restart.
+            try:
+                existing = client.voices.get_all()
+                for v in (existing.voices or []):
+                    if v.name == voice_name:
+                        _voice_clone_cache[user_id] = v.voice_id
+                        print(f"[ OK ]  TTS | Reusing existing clone: user {user_id[:8]} → {v.voice_id}")
+                        return v.voice_id
+            except Exception as e:
+                log.warning("Could not list ElevenLabs voices: %s", e)
+
+            # ── Step 2: Download audio and create new clone ───────────────────
             import requests as _req
 
             print(f"[LOAD]  TTS | Cloning voice for user {user_id[:8]}...")
@@ -92,28 +116,30 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
             r.raise_for_status()
             audio_bytes  = r.content
             content_type = r.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
-            url_lower    = audio_url.lower()
+            url_lower    = audio_url.lower().split("?")[0]  # strip query params before checking ext
 
-            # ElevenLabs IVC accepted formats → use the best quality option available.
-            # Recommended: MP3 (≥128kbps) or WAV (44.1kHz mono/stereo, ≥30s, ≤300s).
-            # Supported: mp3, wav, ogg, flac, m4a, webm.
-            # Avoid: mp4 (video container — ElevenLabs rejects it), opus (use ogg).
+            # ElevenLabs IVC accepted formats (best → acceptable):
+            # WAV 44.1kHz/48kHz mono, ≥30s, ≤300s  → best quality
+            # MP3 ≥128kbps mono, ≥30s, ≤300s        → very good, most common
+            # FLAC                                   → lossless, excellent
+            # OGG / M4A / WebM                       → accepted but lower priority
+            # Avoid: raw .mp4 (video container — ElevenLabs rejects it).
             if url_lower.endswith(".wav") or "wav" in content_type:
                 ext, mime = "wav", "audio/wav"
             elif url_lower.endswith(".flac") or "flac" in content_type:
                 ext, mime = "flac", "audio/flac"
             elif url_lower.endswith(".ogg") or "ogg" in content_type:
                 ext, mime = "ogg", "audio/ogg"
-            elif url_lower.endswith(".m4a") or "m4a" in content_type or "mp4" in content_type:
-                ext, mime = "m4a", "audio/mp4"
+            elif url_lower.endswith(".m4a") or "m4a" in content_type:
+                ext, mime = "m4a", "audio/x-m4a"
             elif url_lower.endswith(".webm") or "webm" in content_type:
                 ext, mime = "webm", "audio/webm"
             else:
-                ext, mime = "mp3", "audio/mpeg"  # default — most common
+                ext, mime = "mp3", "audio/mpeg"  # safe default
 
-            client   = _get_el_client()
+            # SDK voices.ivc.create() is the correct IVC endpoint in elevenlabs v2+.
             response = client.voices.ivc.create(
-                name=f"neocall_{user_id}",
+                name=voice_name,
                 files=[(f"sample.{ext}", audio_bytes, mime)],
                 description=f"NeoCall cloned voice for user {user_id}",
             )
@@ -161,38 +187,105 @@ def _pcm_bytes_to_twilio_frames(raw_pcm: bytes) -> Generator[bytes, None, None]:
 # ── Sentence splitter ──────────────────────────────────────────────────────────
 
 def _split_sentences(text: str) -> list[str]:
+    """
+    Split text into chunks for ElevenLabs synthesis.
+
+    Strategy: keep the whole response as ONE chunk unless it exceeds 400 chars.
+    Splitting into multiple sentences means multiple ElevenLabs round-trips,
+    each adding ~300-600ms latency. For typical agent responses (<300 chars)
+    a single call is always faster.
+    Only split long responses so ElevenLabs doesn't time out on very large inputs.
+    """
     text = text.strip()
     if not text:
         return []
+    if len(text) <= 400:
+        return [text]
+
+    # Long response: split on sentence boundaries and merge greedily up to 400 chars
     parts = re.split(r'(?<=[.!?;])\s+', text)
-    sentences: list[str] = []
+    chunks: list[str] = []
+    current = ""
     for part in parts:
         part = part.strip()
         if not part:
             continue
-        if sentences and len(sentences[-1].split()) < 4:
-            sentences[-1] += " " + part
+        if not current:
+            current = part
+        elif len(current) + 1 + len(part) <= 400:
+            current += " " + part
         else:
-            sentences.append(part)
-    return sentences or [text]
+            chunks.append(current)
+            current = part
+    if current:
+        chunks.append(current)
+    return chunks or [text]
 
 
 # ── ElevenLabs synthesis ───────────────────────────────────────────────────────
 
+# ElevenLabs eleven_turbo_v2_5 accepts only these language_code values.
+# Urdu (ur) and Hindi (hi) are NOT in the supported list — omitting language_code
+# for those lets ElevenLabs auto-detect from the script, which works correctly.
+_EL_SUPPORTED_LANG_CODES = frozenset({
+    "en", "ar", "zh", "cs", "da", "nl", "fi", "fr", "de",
+    "el", "id", "it", "ja", "ko", "ms", "no", "pl", "pt",
+    "ro", "ru", "sk", "es", "sv", "ta", "tr", "uk", "vi",
+})
+
+# Map internal lang codes to ElevenLabs BCP-47 codes where they differ.
+# Full names (e.g. "English", "Urdu") are normalized by _get_el_lang_code.
+_LANG_ALIAS_TO_CODE = {
+    "english":    "en",  "arabic":     "ar",  "chinese":    "zh",
+    "mandarin":   "zh",  "french":     "fr",  "spanish":    "es",
+    "german":     "de",  "portuguese": "pt",  "italian":    "it",
+    "japanese":   "ja",  "hindi":      "hi",  "urdu":       "ur",
+}
+
+
+def _get_el_lang_code(language: str) -> Optional[str]:
+    """
+    Return the ElevenLabs language_code for the given language, or None if
+    the model does not support an explicit code for that language.
+    Passing None omits language_code from the API call — ElevenLabs will
+    auto-detect from the text, which works well for Urdu, Hindi, etc.
+    """
+    raw = (language or "en").strip().lower().split("-")[0]
+    # Resolve full names → codes
+    code = _LANG_ALIAS_TO_CODE.get(raw, raw)
+    return code if code in _EL_SUPPORTED_LANG_CODES else None
+
+
 def _synth_sentence_stream(
-    sentence: str,
-    voice_id: str,
+    sentence:   str,
+    voice_id:   str,
     stop_event: threading.Event,
+    language:   str = "en",
 ) -> Generator[bytes, None, None]:
     """Stream one sentence via ElevenLabs → raw PCM16 bytes at 8 kHz."""
     client = _get_el_client()
 
-    audio_stream = client.text_to_speech.stream(
+    el_lang = _get_el_lang_code(language)
+
+    from elevenlabs import VoiceSettings
+    stream_kwargs = dict(
         voice_id=voice_id,
         text=sentence,
         model_id="eleven_turbo_v2_5",
         output_format="pcm_8000",
+        voice_settings=VoiceSettings(
+            stability=0.5,
+            similarity_boost=0.85,
+            style=0.0,
+            use_speaker_boost=True,
+        ),
     )
+    # Only pass language_code when ElevenLabs actually supports it.
+    # For Urdu/Hindi/etc., omitting it lets ElevenLabs auto-detect from script.
+    if el_lang:
+        stream_kwargs["language_code"] = el_lang
+
+    audio_stream = client.text_to_speech.stream(**stream_kwargs)
 
     for chunk in audio_stream:
         if stop_event.is_set():
@@ -271,7 +364,7 @@ class TTS:
                     # ElevenLabs chunks don't produce a click artifact at frame boundary.
                     raw_pcm = bytearray()
                     try:
-                        for chunk in _synth_sentence_stream(sentence, voice_id, stop_event):
+                        for chunk in _synth_sentence_stream(sentence, voice_id, stop_event, language):
                             if stop_event.is_set():
                                 return
                             raw_pcm.extend(chunk)
