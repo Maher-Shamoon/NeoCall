@@ -64,8 +64,38 @@ def _get_voice_for_language(language: str) -> str:
 
 # ── Voice clone cache (IVC) ────────────────────────────────────────────────────
 
+# voice_id string → cloned voice ID
+# "_PLAN_ERROR" sentinel → plan doesn't support IVC, never retry until server restart
+# "_FAILED" sentinel → transient failure, retry on next poll cycle
 _voice_clone_cache: dict[str, str] = {}
 _clone_lock = threading.Lock()
+
+_CLONE_PLAN_ERROR = "_PLAN_ERROR"   # permanent — don't retry
+_CLONE_FAILED     = "_FAILED"       # transient — retry on next poll
+
+
+def _extract_el_error(e: Exception) -> tuple[str, bool]:
+    """
+    Parse an ElevenLabs API exception.
+    Returns (clean_message, is_permanent).
+    is_permanent=True means retrying will never help (e.g. plan restriction).
+    """
+    err_str = str(e)
+    # ElevenLabs SDK raises exceptions whose str() is the full HTTP response dump.
+    # Extract the human-readable message from the body dict if present.
+    try:
+        import re as _re
+        m = _re.search(r"'message':\s*'([^']+)'", err_str)
+        if m:
+            msg = m.group(1)
+            permanent = any(k in err_str for k in (
+                "paid_plan_required", "can_not_use_instant_voice_cloning",
+                "payment_required", "quota_exceeded",
+            ))
+            return msg, permanent
+    except Exception:
+        pass
+    return err_str[:120], False
 
 
 def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
@@ -74,18 +104,26 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
 
     Strategy:
       1. Check in-process memory cache (zero latency).
+         Returns None immediately for plan-error sentinel (no retry).
       2. Check ElevenLabs for an existing voice named neocall_<user_id>
          (survives server restarts, avoids creating duplicate clones).
       3. Download audio from audio_url and create a new IVC clone.
     """
     if not user_id or not audio_url:
         return None
-    if user_id in _voice_clone_cache:
-        return _voice_clone_cache[user_id]
+
+    cached = _voice_clone_cache.get(user_id)
+    if cached == _CLONE_PLAN_ERROR:
+        return None   # plan doesn't support IVC — don't retry, don't log
+    if cached and cached != _CLONE_FAILED:
+        return cached  # valid voice_id
 
     with _clone_lock:
-        if user_id in _voice_clone_cache:
-            return _voice_clone_cache[user_id]
+        cached = _voice_clone_cache.get(user_id)
+        if cached == _CLONE_PLAN_ERROR:
+            return None
+        if cached and cached != _CLONE_FAILED:
+            return cached
 
         api_key = _env("ELEVENLABS_API_KEY")
         if not api_key:
@@ -93,11 +131,10 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
             return None
 
         try:
-            client    = _get_el_client()
+            client     = _get_el_client()
             voice_name = f"neocall_{user_id}"
 
             # ── Step 1: Check if clone already exists on ElevenLabs ───────────
-            # Avoids creating a new clone on every server restart.
             try:
                 existing = client.voices.get_all()
                 for v in (existing.voices or []):
@@ -106,7 +143,8 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
                         print(f"[ OK ]  TTS | Reusing existing clone: user {user_id[:8]} → {v.voice_id}")
                         return v.voice_id
             except Exception as e:
-                log.warning("Could not list ElevenLabs voices: %s", e)
+                msg, _ = _extract_el_error(e)
+                log.warning("Could not list ElevenLabs voices: %s", msg)
 
             # ── Step 2: Download audio and create new clone ───────────────────
             import requests as _req
@@ -116,14 +154,8 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
             r.raise_for_status()
             audio_bytes  = r.content
             content_type = r.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
-            url_lower    = audio_url.lower().split("?")[0]  # strip query params before checking ext
+            url_lower    = audio_url.lower().split("?")[0]
 
-            # ElevenLabs IVC accepted formats (best → acceptable):
-            # WAV 44.1kHz/48kHz mono, ≥30s, ≤300s  → best quality
-            # MP3 ≥128kbps mono, ≥30s, ≤300s        → very good, most common
-            # FLAC                                   → lossless, excellent
-            # OGG / M4A / WebM                       → accepted but lower priority
-            # Avoid: raw .mp4 (video container — ElevenLabs rejects it).
             if url_lower.endswith(".wav") or "wav" in content_type:
                 ext, mime = "wav", "audio/wav"
             elif url_lower.endswith(".flac") or "flac" in content_type:
@@ -135,9 +167,8 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
             elif url_lower.endswith(".webm") or "webm" in content_type:
                 ext, mime = "webm", "audio/webm"
             else:
-                ext, mime = "mp3", "audio/mpeg"  # safe default
+                ext, mime = "mp3", "audio/mpeg"
 
-            # SDK voices.ivc.create() is the correct IVC endpoint in elevenlabs v2+.
             response = client.voices.ivc.create(
                 name=voice_name,
                 files=[(f"sample.{ext}", audio_bytes, mime)],
@@ -150,8 +181,14 @@ def _get_or_create_cloned_voice(user_id: str, audio_url: str) -> Optional[str]:
             return voice_id
 
         except Exception as e:
-            log.error("Voice clone failed for user %s: %s", user_id, e)
-            print(f"[WARN]  TTS | Voice clone failed ({e}) — using default voice")
+            msg, permanent = _extract_el_error(e)
+            if permanent:
+                _voice_clone_cache[user_id] = _CLONE_PLAN_ERROR
+                print(f"[WARN]  TTS | Voice cloning not available for user {user_id[:8]}: {msg}")
+                print(f"[WARN]  TTS | Upgrade your ElevenLabs plan to enable IVC. Using default voice.")
+            else:
+                _voice_clone_cache[user_id] = _CLONE_FAILED
+                print(f"[WARN]  TTS | Voice clone failed for user {user_id[:8]}: {msg} — will retry next poll")
             return None
 
 
@@ -353,36 +390,56 @@ class TTS:
         stop_event = threading.Event()
 
         def _producer():
+            # carry: leftover PCM bytes that didn't fill a complete frame yet.
+            # Kept across ElevenLabs chunks so frames are always exactly 320 bytes
+            # with no click artifacts at chunk boundaries.
+            carry = bytearray()
+
+            def _flush_carry(final: bool = False):
+                nonlocal carry
+                while len(carry) >= TWILIO_FRAME_BYTES:
+                    frame = bytes(carry[:TWILIO_FRAME_BYTES])
+                    del carry[:TWILIO_FRAME_BYTES]
+                    if stop_event.is_set():
+                        return
+                    try:
+                        frame_q.put(frame, timeout=0.5)
+                    except queue.Full:
+                        if stop_event.is_set():
+                            return
+                if final and carry:
+                    # Pad last frame to exactly 320 bytes
+                    frame = bytes(carry) + b"\x00" * (TWILIO_FRAME_BYTES - len(carry))
+                    carry.clear()
+                    try:
+                        frame_q.put(frame, timeout=0.5)
+                    except queue.Full:
+                        pass
+
             try:
                 for sentence in sentences:
                     if stop_event.is_set():
                         break
                     if not sentence.strip():
                         continue
-
-                    # Accumulate full sentence PCM before framing so partial
-                    # ElevenLabs chunks don't produce a click artifact at frame boundary.
-                    raw_pcm = bytearray()
                     try:
                         for chunk in _synth_sentence_stream(sentence, voice_id, stop_event, language):
                             if stop_event.is_set():
                                 return
-                            raw_pcm.extend(chunk)
+                            if not chunk:
+                                continue
+                            # ElevenLabs PCM16 is already properly leveled — append raw.
+                            # Per-chunk normalization causes volume pumping and crackle
+                            # because tiny chunks have wildly different peak values.
+                            carry.extend(chunk)
+                            _flush_carry(final=False)
                     except Exception as e:
                         log.error("ElevenLabs stream error: %s", e)
                         continue
 
-                    if stop_event.is_set():
-                        return
-
-                    for frame in _pcm_bytes_to_twilio_frames(bytes(raw_pcm)):
-                        if stop_event.is_set():
-                            return
-                        try:
-                            frame_q.put(frame, timeout=0.1)
-                        except queue.Full:
-                            if stop_event.is_set():
-                                return
+                # Flush any remaining bytes as the final padded frame
+                if not stop_event.is_set():
+                    _flush_carry(final=True)
 
             except Exception as e:
                 log.error("TTS producer error: %s", e)
@@ -399,7 +456,7 @@ class TTS:
         try:
             while True:
                 try:
-                    frame = frame_q.get(timeout=15.0)
+                    frame = frame_q.get(timeout=20.0)
                 except queue.Empty:
                     log.warning("TTS queue timeout — ElevenLabs stalled or no audio")
                     break

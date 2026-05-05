@@ -22,7 +22,7 @@ from app.core.broadcaster import broadcaster
 from app.services.model_manager import model_manager
 from brain.asr import transcribe_audio
 from brain.live_voice_loop import ask_brain
-from brain.db_tool import get_company_db_url, needs_db_lookup
+from brain.db_tool import get_company_db_url, get_audio_url, needs_db_lookup
 from brain.localization import (
     get_hold_messages,
     get_greeting,
@@ -36,7 +36,7 @@ from brain.localization import (
 )
 
 # Cached at module load — read on every 50fps audio frame otherwise.
-BARGE_ENERGY_THRESHOLD = float(os.getenv("BARGE_ENERGY_THRESHOLD", "800"))
+BARGE_ENERGY_THRESHOLD = float(os.getenv("BARGE_ENERGY_THRESHOLD", "400"))
 
 _HANGUP_KEYWORDS = (
     "hang up", "goodbye", "bye bye", "good bye", "bye",
@@ -233,7 +233,7 @@ async def handle_media_stream(websocket: WebSocket):
     SPEECH_THRESHOLD  = settings.SPEECH_THRESHOLD
     SILENCE_THRESHOLD = settings.SILENCE_THRESHOLD
     MIN_SPEECH_FRAMES = settings.MIN_SPEECH_FRAMES
-    BARGE_THRESHOLD   = SPEECH_THRESHOLD * 2
+    BARGE_THRESHOLD   = max(1, SPEECH_THRESHOLD - 1)
     MAX_SPEECH_BYTES  = 8000 * settings.MAX_SPEECH_SECONDS
 
     speech_frames      = 0
@@ -241,12 +241,22 @@ async def handle_media_stream(websocket: WebSocket):
     is_speaking        = False
     speech_frame_count = 0
     barge_frames       = 0
+    # Carry buffer: holds audio from short discarded captures so it can be
+    # prepended to the next real capture instead of being silently dropped.
+    # Cleared after it's merged into a valid capture or after 2 seconds.
+    _carry_buffer: bytearray = bytearray()
+    _carry_age_frames: int   = 0        # frames elapsed since carry was stored
+    _CARRY_MAX_FRAMES: int   = 100      # ~2s of 20ms frames — discard if older
 
     tts_task                       = None
     speech_task: asyncio.Task | None = None
     is_playing_tts                 = False
     is_processing                  = False
     proc_lock                      = asyncio.Lock()
+    # Pending audio buffer: captures that arrive while processing is locked
+    # get merged here instead of dropped. After the current turn finishes,
+    # this buffer is sent as a follow-up turn so no speech is ever lost.
+    _pending_audio: bytearray = bytearray()
 
     call_start      = time.monotonic()
     interrupt_count = 0
@@ -299,7 +309,7 @@ async def handle_media_stream(websocket: WebSocket):
 
             while True:
                 try:
-                    frame = await asyncio.wait_for(frame_q.get(), timeout=5.0)
+                    frame = await asyncio.wait_for(frame_q.get(), timeout=20.0)
                 except asyncio.TimeoutError:
                     print("[TTS]  [WARN] Stream timeout — ElevenLabs stalled")
                     break
@@ -369,13 +379,28 @@ async def handle_media_stream(websocket: WebSocket):
         speech_frames = silence_frames = speech_frame_count = barge_frames = 0
         is_speaking   = False
 
+    def _age_carry():
+        nonlocal _carry_age_frames, _carry_buffer
+        _carry_age_frames += 1
+        if _carry_age_frames > _CARRY_MAX_FRAMES:
+            _carry_buffer     = bytearray()
+            _carry_age_frames = 0
+
     # ── process_speech ────────────────────────────────────────────────────────
 
     async def process_speech(captured: bytes):
-        nonlocal tts_task, is_processing, total_turns, user_hung_up, call_active, irrelevant_count, is_playing_tts
-        if not call_active or proc_lock.locked():
+        nonlocal tts_task, is_processing, total_turns, user_hung_up, call_active, irrelevant_count, is_playing_tts, _pending_audio
+        if not call_active:
+            return
+        # If already processing, queue this audio to merge after current turn.
+        if proc_lock.locked():
+            _pending_audio.extend(captured)
             return
         await proc_lock.acquire()
+        # Prepend any queued audio from captures that arrived while we were locked.
+        if _pending_audio:
+            captured = bytes(_pending_audio) + captured
+            _pending_audio.clear()
         is_processing = True
         hold_task     = None
 
@@ -488,6 +513,16 @@ async def handle_media_stream(websocket: WebSocket):
                         if score > best_score:
                             best_score = score
                             best_lang, best_text = lang_code, transcript
+
+                    # Tie-break: when scores are equal (e.g. purely numeric/digit
+                    # utterances like order IDs score 1.00 for BOTH probes),
+                    # prefer the English probe — DB data is stored in English and
+                    # English ASR is more accurate for alphanumeric identifiers.
+                    if abs(best_score - _script_score(candidates[0][0], candidates[0][1])) < 1e-6:
+                        for lang_code, transcript in candidates:
+                            if lang_code == "en":
+                                best_lang, best_text = lang_code, transcript
+                                break
 
                     chosen_lang, user_text = best_lang, best_text
                     scores_str = " | ".join(
@@ -606,7 +641,13 @@ async def handle_media_stream(websocket: WebSocket):
             # ── Hold message (fires while LLM+DB runs concurrently) ───────────
             hold_task = None
             db_url = get_company_db_url(user_id) if user_id else None
-            _db_needed = db_url and needs_db_lookup(user_text)
+            # Pass the last few turns as context so the LLM understands
+            # short/ambiguous utterances like "A233Q" as an order ID response.
+            _recent_ctx = " | ".join(
+                t["content"] for t in conversation_history[-4:]
+                if t.get("content")
+            )
+            _db_needed = db_url and needs_db_lookup(user_text, _recent_ctx)
             if db_url:
                 print(f"{call_tag} [DB]   URL found | needs_lookup={bool(_db_needed)}")
             else:
@@ -717,6 +758,11 @@ async def handle_media_stream(websocket: WebSocket):
                 proc_lock.release()
             except RuntimeError:
                 pass
+            # If audio was queued while we were processing, fire it now as the next turn.
+            if _pending_audio and call_active and not is_playing_tts:
+                queued = bytes(_pending_audio)
+                _pending_audio.clear()
+                asyncio.create_task(process_speech(queued))
 
     # ── Main receive loop ─────────────────────────────────────────────────────
 
@@ -766,7 +812,8 @@ async def handle_media_stream(websocket: WebSocket):
                 primary_language   = ai_cfg["primary_language"]
                 secondary_language = ai_cfg["secondary_language"]
                 auto_detect        = ai_cfg["auto_detect"]
-                audio_url          = ai_cfg["audio_url"]
+                # audio_url comes from db_tool's real-time config store — always current.
+                audio_url          = get_audio_url(user_id) or ""
                 ai_config          = ai_cfg.get("preferences", {})
 
                 # ── Outbound: determine greeting language from CSV ────────────
@@ -808,31 +855,36 @@ async def handle_media_stream(websocket: WebSocket):
                     except Exception as e:
                         print(f"[CALL] [WARN] Failed to save stream_sid: {e}")
 
-                # ── Voice clone pre-warm ──────────────────────────────────────
-                # If the business has a voice audio URL, trigger the ElevenLabs
-                # IVC clone NOW — before greeting TTS — so the first TTS call
-                # uses the cached voice_id and doesn't block inside the producer.
-                # Without this, the producer thread blocks for 10–30s on clone
-                # creation and the send_tts consumer times out at 5s.
+                # ── Voice clone check ─────────────────────────────────────────
+                # Clones are pre-warmed at server startup and kept current by the
+                # config poller. Only attempt a clone here if the cache is empty
+                # (e.g. new user registered after startup, or startup clone failed).
                 if audio_url and user_id:
-                    print(f"[TTS]  Pre-warming voice clone for user {user_id[:8]}...")
-                    try:
-                        from brain.tts import _get_or_create_cloned_voice
-                        cloned = await asyncio.wait_for(
-                            asyncio.to_thread(_get_or_create_cloned_voice, user_id, audio_url),
-                            timeout=40.0,
-                        )
-                        if cloned:
-                            print(f"[TTS]  Voice clone ready: {cloned}")
-                        else:
-                            print(f"[TTS]  [WARN] Voice clone failed — using default voice")
-                            audio_url = ""   # clear so TTS falls back to default cleanly
-                    except asyncio.TimeoutError:
-                        print(f"[TTS]  [WARN] Voice clone timed out (40s) — using default voice")
+                    from brain.tts import _voice_clone_cache, _CLONE_PLAN_ERROR, _CLONE_FAILED
+                    cached_val = _voice_clone_cache.get(user_id)
+                    if cached_val == _CLONE_PLAN_ERROR:
+                        # Plan doesn't support IVC — fall back silently, no retry
                         audio_url = ""
-                    except Exception as e:
-                        print(f"[TTS]  [WARN] Voice clone error: {e} — using default voice")
-                        audio_url = ""
+                    elif cached_val and cached_val != _CLONE_FAILED:
+                        # Valid voice_id already in cache
+                        print(f"[TTS]  Voice clone ready for user {user_id[:8]}")
+                    else:
+                        # Not cached or previous transient failure — attempt clone
+                        print(f"[TTS]  Clone not cached — warming for user {user_id[:8]}...")
+                        try:
+                            from brain.tts import _get_or_create_cloned_voice
+                            cloned = await asyncio.wait_for(
+                                asyncio.to_thread(_get_or_create_cloned_voice, user_id, audio_url),
+                                timeout=40.0,
+                            )
+                            if not cloned:
+                                audio_url = ""
+                        except asyncio.TimeoutError:
+                            print(f"[TTS]  [WARN] Voice clone timed out (40s) — using default voice")
+                            audio_url = ""
+                        except Exception as e:
+                            print(f"[TTS]  [WARN] Voice clone error: {e} — using default voice")
+                            audio_url = ""
 
                 # ── Greeting ──────────────────────────────────────────────────
                 company = await asyncio.to_thread(_fetch_company_name, neocall_number)
@@ -999,10 +1051,17 @@ async def handle_media_stream(websocket: WebSocket):
                         silence_frames  = 0
                         if speech_frames >= SPEECH_THRESHOLD and not is_speaking:
                             is_speaking = True
+                            # Prepend any recent carry audio so we don't miss
+                            # the leading frames of a multi-burst utterance.
+                            if _carry_buffer:
+                                speech_buffer[:0] = _carry_buffer
+                                speech_frame_count += len(_carry_buffer) // frame_size
+                                _carry_buffer.clear()
                         if is_speaking:
                             speech_buffer.extend(frame)
                             speech_frame_count += 1
                     else:
+                        _age_carry()
                         speech_frames  = max(0, speech_frames - 2)
                         silence_frames += 1
                         if is_speaking:
@@ -1010,11 +1069,16 @@ async def handle_media_stream(websocket: WebSocket):
                             if silence_frames >= SILENCE_THRESHOLD:
                                 if speech_frame_count >= MIN_SPEECH_FRAMES:
                                     captured = bytes(speech_buffer)
+                                    _carry_buffer.clear()   # valid capture — discard carry
                                     print(f"[VAD]  Speech captured — {speech_frame_count} frames ({len(captured)//160*20}ms)")
                                     reset_vad()
                                     speech_task = asyncio.create_task(process_speech(captured))
                                 else:
-                                    print(f"[VAD]  Noise discarded ({speech_frame_count} frames < min {MIN_SPEECH_FRAMES})")
+                                    # Too short — stash into carry buffer instead of discarding.
+                                    # Next speech burst will prepend it to recover the full phrase.
+                                    _carry_buffer[:] = bytes(speech_buffer)
+                                    _carry_age_frames = 0
+                                    print(f"[VAD]  Short burst ({speech_frame_count} frames) — carried forward")
                                     reset_vad()
                         else:
                             if silence_frames > 50:

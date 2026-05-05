@@ -226,7 +226,12 @@ def route(state: AgentState) -> AgentState:
     # Inbound calls: DB lookup allowed
     db_url = get_company_db_url(user_id) if user_id else None
 
-    needs_lookup = needs_db_lookup(question, agent_notes)
+    # Build conversation context for needs_db_lookup so it understands
+    # short replies like "A233Q" that only make sense after the agent asked for an ID.
+    _recent_ctx = " | ".join(
+        t.get("content", "") for t in history[-4:] if t.get("content")
+    )
+    needs_lookup = needs_db_lookup(question, _recent_ctx)
     if not db_url:
         print(f"[DB]   route: no db_url for user {user_id[:8] if user_id else '?'}")
     elif not needs_lookup:
@@ -235,31 +240,34 @@ def route(state: AgentState) -> AgentState:
         return {**state, "active_language": active, "needs_db": False, "db_result": "",
                 "db_validation_needed": False, "db_schema_hint": ""}
 
-    # Check if we already have customer identification from history.
-    # Patterns cover English, Urdu/Hindi, and Arabic — history may be in any script.
-    history_text = _format_history(history)
-    history_lower = history_text.lower()
+    # Check if any USER message in history contains an actual identifier value.
+    # Only scan user turns — agent turns contain phrases like "order number" too,
+    # which falsely trigger has_id_info and skip the validation ask.
     import re
-    id_patterns = [
-        r"\border\s*(id|number|#|no\.?)\b",
-        r"\border\s+\d{2,}\b",
-        r"\bmy\s+name\s+is\b",
-        r"[\w.+-]+@[\w-]+\.[\w.-]+",   # email
-        r"\b\+?\d{7,15}\b",            # phone / numeric ID
-        r"\baccount\s*(id|number|#|no\.?)\b",
-        r"\binvoice\s*(id|number|#|no\.?)\b",
-        r"\bcustomer\s*(id|number|#|no\.?)\b",
-        r"\btracking\s*(id|number|#|no\.?)\b",
-        r"\d{3,}",                      # any 3+ digit number = likely an ID
-        # Urdu/Hindi name/identity phrases
-        r"میرا\s+نام",                  # "mera naam" (my name)
-        r"میں\s+ہوں",                   # "main hoon" (I am)
-        r"مجھے\s+\w+\s+کہتے",          # "mujhe X kehte hain"
-        r"نام\s+ہے",                    # "naam hai"
-        r"मेरा\s+नाम",                  # Hindi: mera naam
-        r"اسمي",                        # Arabic: my name is
+    user_messages = [
+        t.get("content", "")
+        for t in history
+        if t.get("role") == "user"
     ]
-    has_id_info = any(re.search(p, history_text) for p in id_patterns)
+    # Also include the current question
+    user_messages.append(question)
+    user_text_combined = "\n".join(user_messages)
+
+    id_value_patterns = [
+        r"[\w.+-]+@[\w-]+\.[\w.-]+",   # email address
+        r"\b\+?\d{7,15}\b",            # phone / long numeric ID
+        r"\b\d{3,}\b",                  # 3+ digit number (order/invoice/tracking)
+        r"\bmy\s+name\s+is\s+\w+",    # English name introduction with actual name
+        r"\bi\s+am\s+\w+",             # "I am <name>"
+        r"میرا\s+نام\s+\S+",    # Urdu: mera naam <name>
+        r"میں\s+\S+\s+ہوں",          # Urdu: main <name> hoon
+        r"مجھے\s+\S+\s+کہتے",  # Urdu: mujhe <name> kehte
+        r"نام\s+\S+\s+ہے",                # Urdu: naam <name> hai
+        r"मेरा\s+नाम\s+\S+",    # Hindi: mera naam <name>
+        r"اسمي\s+\S+",                           # Arabic: ismi <name>
+    ]
+    has_id_info = any(re.search(p, user_text_combined, re.IGNORECASE) for p in id_value_patterns)
+    history_text = _format_history(history)
 
     schema_hint = get_db_schema_hint(db_url)
     if has_id_info:
@@ -339,37 +347,6 @@ def generate(state: AgentState) -> AgentState:
     lang_instruction = _language_instruction(active_language)
     persona          = _build_persona(ai_config)
 
-    # ── Special case: inbound DB validation — ask for customer ID ──────────────
-    if db_validation_needed:
-        schema_lower = db_schema_hint.lower()
-        if "order_id" in schema_lower or "order id" in schema_lower:
-            id_question = "Could you please share your order ID or order number?"
-        elif "email" in schema_lower:
-            id_question = "Could you please share your email address or name so I can look that up?"
-        elif "phone" in schema_lower or "mobile" in schema_lower:
-            id_question = "Could you please share your phone number or name for verification?"
-        else:
-            id_question = "Could you please share your name or account details so I can look that up?"
-
-        response = _call_llm(
-            """{lang_instruction}
-{persona}
-The customer is asking about their record in the database. Ask them to verify their identity first.
-Ask naturally: {id_question}
-ONE sentence. Be polite.
-{history_section}
-Customer said: {question}
-Your response:""",
-            {
-                "lang_instruction": lang_instruction,
-                "persona":          persona,
-                "id_question":      id_question,
-                "history_section":  history_section,
-                "question":         question,
-            }
-        )
-        return {**state, "messages": [AIMessage(content=response)]}
-
     # ── Special case: repeated irrelevant turns ────────────────────────────────
     if irrelevant_count >= 3:
         if irrelevant_count == 3:
@@ -396,14 +373,29 @@ Your response:""",
             response = response + " [END_CALL]"
         return {**state, "messages": [AIMessage(content=response)]}
 
-    # ── DB result section (inbound only — outbound never reaches here with db) ──
+    # ── DB section (inbound only) ─────────────────────────────────────────────
     db_section = ""
-    if db_result == "NO_RECORDS":
-        db_section = "\nDATABASE: No records found matching this query.\n"
+    if db_validation_needed:
+        db_section = f"""
+DATABASE ACCESS NEEDED:
+The customer wants account/order information but has NOT yet provided identifying details.
+Available fields in the database: {db_schema_hint}
+→ Ask the customer for the specific identifier(s) needed to look them up (e.g. email, order ID, phone number — based on the fields above).
+→ Ask for ONE field at a time. Be natural and conversational, not robotic.
+→ Do NOT say "I need to verify your identity" — just ask naturally for the info.
+"""
+    elif db_result == "NO_RECORDS":
+        db_section = f"""
+DATABASE RESULT: No matching records found.
+→ Tell the customer clearly that you could not find any record matching the details they provided.
+→ Apologize briefly and suggest they double-check the information (e.g. spelling of email, order number).
+→ Ask if they want to try again with different details, or if there is anything else you can help with.
+→ Do NOT make up information or pretend the record exists.
+"""
     elif db_result == "DATABASE_EMPTY":
         db_section = "\nDATABASE: The company database appears to be empty.\n"
     elif db_result:
-        db_section = f"\nDATABASE RESULT:\n{db_result}\n"
+        db_section = f"\nDATABASE RESULT (use this to answer the customer's question):\n{db_result}\n"
 
     # ── Outbound call ──────────────────────────────────────────────────────────
     if call_type == "outbound":
@@ -458,10 +450,10 @@ BUSINESS KNOWLEDGE:
 {db_section}{history_section}
 RULES:
 1. You have ALREADY greeted the customer (see conversation history). Do NOT greet again.
-2. If the customer asks who you are or your name, answer with your name from the PERSONA block. Do not re-deliver the greeting.
-3. LANGUAGE: Always respond in the SAME language and script the customer used in their latest message. If the customer switches language mid-call, switch with them immediately and stay in their new language for all remaining turns. Never refuse a language switch request.
-4. Answer from business knowledge or database results only.
-5. If the answer is not available: say so briefly in the customer's language. Never guess or fabricate information.
+2. BUSINESS KNOWLEDGE is your PRIMARY source of truth. Before answering ANY factual question about the company (name, products, services, hours, policies, prices, contact info), you MUST check the BUSINESS KNOWLEDGE section above. If the answer is there, use it exactly. Never substitute your own knowledge or persona defaults.
+3. If the customer asks who you are or your name, answer with your name from the PERSONA block. Do not re-deliver the greeting.
+4. LANGUAGE: Always respond in the SAME language and script the customer used in their latest message. If the customer switches language mid-call, switch with them immediately and stay in their new language for all remaining turns. Never refuse a language switch request.
+5. If the answer is not in BUSINESS KNOWLEDGE or DATABASE RESULT: say so briefly in the customer's language. Never guess or fabricate information.
 6. CALL CLOSING FLOW — follow this order strictly:
    a. After answering the customer's question fully, ask if they need anything else — in the customer's language.
    b. If the customer says no / nothing more / gives a short dismissal — thank them warmly, say a natural goodbye in their language, then append [END_CALL] at the very end.

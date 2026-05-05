@@ -84,7 +84,43 @@ async def lifespan(app: FastAPI):
     model_manager.load_all()
     print(f"[ OK ]  ALL | All models loaded ({_fmt(_time.monotonic()-t0)})")
 
-    # ── STEP 4: Campaign poller ───────────────────────────────────────────────
+    # ── STEP 4: Config preload (companyDatabaseUrl + audioFileUrl) + voice clones ─
+    # Loads all per-user URLs into memory so calls never wait for a Mongo lookup.
+    # Also starts the background poller that watches for real-time URL changes.
+    print("[LOAD]  CFG | Preloading business configs (DB URLs + audio URLs)...")
+    t0 = _time.monotonic()
+    from brain.db_tool import preload_all_configs, get_audio_url
+    await asyncio.to_thread(preload_all_configs)
+    print(f"[ OK ]  CFG | Business configs loaded ({_fmt(_time.monotonic()-t0)})")
+
+    # Pre-warm voice clones for every user that has an audioFileUrl.
+    # Uses the already-loaded _config_store — no extra Mongo round-trip.
+    async def _prewarm_voice_clones():
+        try:
+            from brain.db_tool import _config_store, _config_lock
+            from brain.tts import _get_or_create_cloned_voice
+            with _config_lock:
+                entries = [(uid, cfg["audio_url"])
+                           for uid, cfg in _config_store.items()
+                           if cfg.get("audio_url")]
+            if not entries:
+                print("[ OK ]  TTS | No voice clones configured — skipping pre-warm")
+                return
+            print(f"[LOAD]  TTS | Pre-warming {len(entries)} voice clone(s)...")
+            tasks = [asyncio.to_thread(_get_or_create_cloned_voice, uid, url)
+                     for uid, url in entries]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            ok  = sum(1 for r in results if isinstance(r, str) and r)
+            err = sum(1 for r in results if not isinstance(r, str) or not r)
+            print(f"[ OK ]  TTS | Voice clones ready: {ok} cloned, {err} skipped/failed")
+        except Exception as e:
+            print(f"[WARN]  TTS | Voice clone pre-warm error: {e}")
+
+    t0 = _time.monotonic()
+    await _prewarm_voice_clones()
+    print(f"[ OK ]  TTS | Clone pre-warm done ({_fmt(_time.monotonic()-t0)})")
+
+    # ── STEP 5: Campaign poller ───────────────────────────────────────────────
     from brain.outbound_campaign import start_campaign_poller
     start_campaign_poller(loop)
     print("[ OK ]  OBD | Outbound campaign poller started")
@@ -113,6 +149,11 @@ async def lifespan(app: FastAPI):
         try:
             from brain.vectorstore import stop_poller
             stop_poller()
+        except Exception:
+            pass
+        try:
+            from brain.db_tool import stop_config_poller
+            stop_config_poller()
         except Exception:
             pass
         try:
