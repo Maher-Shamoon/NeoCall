@@ -41,11 +41,11 @@ class Settings:
     INBOUND_MAX_CONCURRENT: int = int(os.getenv("INBOUND_MAX_CONCURRENT", "10"))
 
     # ── VAD ───────────────────────────────────────────────────────
-    VAD_AGGRESSIVENESS: int = int(os.getenv("VAD_AGGRESSIVENESS", 2))
-    SPEECH_THRESHOLD: int   = int(os.getenv("SPEECH_THRESHOLD", 4))
-    SILENCE_THRESHOLD: int  = int(os.getenv("SILENCE_THRESHOLD", 12))
-    MIN_SPEECH_FRAMES: int  = int(os.getenv("MIN_SPEECH_FRAMES", 3))
-    MAX_SPEECH_SECONDS: int = int(os.getenv("MAX_SPEECH_SECONDS", 15))
+    VAD_AGGRESSIVENESS: int = int(os.getenv("VAD_AGGRESSIVENESS", "2"))
+    SPEECH_THRESHOLD: int   = int(os.getenv("SPEECH_THRESHOLD",   "4"))
+    SILENCE_THRESHOLD: int  = int(os.getenv("SILENCE_THRESHOLD",  "12"))
+    MIN_SPEECH_FRAMES: int  = int(os.getenv("MIN_SPEECH_FRAMES",  "3"))
+    MAX_SPEECH_SECONDS: int = int(os.getenv("MAX_SPEECH_SECONDS", "15"))
 
 
 settings = Settings()

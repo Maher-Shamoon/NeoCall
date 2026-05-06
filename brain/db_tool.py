@@ -26,6 +26,26 @@ from pymongo import MongoClient
 from brain.config import LLM_MODEL, LLM_TEMPERATURE
 
 
+# ── MongoDB connection pool ────────────────────────────────────────────────────
+# One MongoClient per db_url — keeps the connection alive across queries so each
+# query doesn't pay a DNS + TLS handshake (~200-500ms per cold connection).
+_mongo_clients: dict[str, "MongoClient"] = {}
+_mongo_client_lock = threading.Lock()
+
+
+def _get_mongo_client(db_url: str) -> "MongoClient":
+    with _mongo_client_lock:
+        if db_url not in _mongo_clients:
+            _mongo_clients[db_url] = MongoClient(
+                db_url,
+                serverSelectionTimeoutMS=5000,
+                connectTimeoutMS=5000,
+                socketTimeoutMS=10000,
+                maxPoolSize=5,
+            )
+        return _mongo_clients[db_url]
+
+
 # ── Poll interval ──────────────────────────────────────────────────────────────
 CONFIG_POLL_INTERVAL = int(os.getenv("CONFIG_POLL_INTERVAL", "60"))  # seconds
 
@@ -104,7 +124,9 @@ def _resolve_mongo_db(client):
 def _fetch_config_for_user(user_id: str) -> dict:
     """
     Fetch companyDatabaseUrl and audioFileUrl for one user from aiconfigs.
-    Returns {"db_url": str|None, "audio_url": str|None}.
+    Returns {"db_url": str|None, "audio_url": str|None} on success.
+    Returns {"error": True} on network/DB error — callers must check this
+    and skip cache updates so a transient outage never evicts valid cached data.
     """
     from brain.vectorstore import _get_db
     try:
@@ -130,7 +152,7 @@ def _fetch_config_for_user(user_id: str) -> dict:
         return {"db_url": db_url, "audio_url": raw_aud or None}
     except Exception as e:
         print(f"[DB]   [WARN] _fetch_config_for_user({user_id[:8]}): {e}")
-        return {"db_url": None, "audio_url": None}
+        return {"error": True}  # transient failure — do NOT update cache
 
 
 # ── Startup preload ────────────────────────────────────────────────────────────
@@ -203,6 +225,13 @@ def _config_poll():
                 return
             try:
                 new_cfg = _fetch_config_for_user(uid)
+
+                # Skip update entirely on transient network/DB error.
+                # A failed fetch returns {"error": True} — we must NOT compare
+                # None values against cached data or we'd falsely evict clones.
+                if new_cfg.get("error"):
+                    continue
+
                 with _config_lock:
                     old_cfg = _config_store.get(uid, {})
 
@@ -229,21 +258,47 @@ def _config_poll():
                     changed = True
 
                 if new_aud != old_aud:
-                    print(f"[DB]   [{uid[:8]}] audioFileUrl changed — evicting voice clone cache")
+                    print(f"[DB]   [{uid[:8]}] audioFileUrl changed — evicting EL + LMNT clone caches")
+                    # ── Evict ElevenLabs clone ─────────────────────────────────
                     try:
                         from brain.tts import _voice_clone_cache, _clone_lock
-                        # Clear ALL sentinels including _CLONE_PLAN_ERROR so that
-                        # a user who upgrades their plan AND changes the URL gets a retry.
+                        # Clear ALL sentinels so a plan-upgrade + URL change gets a retry.
                         with _clone_lock:
                             _voice_clone_cache.pop(uid, None)
-                        # Trigger re-clone in background so next call gets new voice
-                        if new_aud:
-                            def _reclone(u=uid, url=new_aud):
-                                from brain.tts import _get_or_create_cloned_voice
-                                _get_or_create_cloned_voice(u, url)
-                            threading.Thread(target=_reclone, daemon=True).start()
                     except Exception as e:
-                        print(f"[DB]   [{uid[:8]}] Voice clone eviction error: {e}")
+                        print(f"[DB]   [{uid[:8]}] EL clone eviction error: {e}")
+                    # ── Evict LMNT clone ───────────────────────────────────────
+                    try:
+                        from brain.tts_lmnt import evict_lmnt_clone
+                        evict_lmnt_clone(uid)
+                    except Exception as e:
+                        print(f"[DB]   [{uid[:8]}] LMNT clone eviction error: {e}")
+                    # ── Re-warm clones in background with fallback chain ────────
+                    if new_aud:
+                        def _reclone(u=uid, url=new_aud):
+                            print(f"[LOAD]  TTS | Re-warming clone for user {u[:8]} after URL change...")
+                            # Try ElevenLabs first
+                            el_ok = False
+                            try:
+                                from brain.tts import _get_or_create_cloned_voice
+                                vid = _get_or_create_cloned_voice(u, url)
+                                if vid:
+                                    el_ok = True
+                                    print(f"[ OK ]  TTS | EL re-clone ready: user {u[:8]} → {vid}")
+                            except Exception as e:
+                                print(f"[WARN]  TTS | EL re-clone failed for {u[:8]}: {e}")
+                            # If EL failed, try LMNT
+                            if not el_ok:
+                                try:
+                                    from brain.tts_lmnt import get_or_create_lmnt_voice
+                                    vid = get_or_create_lmnt_voice(u, url)
+                                    if vid:
+                                        print(f"[ OK ]  TTS | LMNT re-clone ready: user {u[:8]} → {vid}")
+                                    else:
+                                        print(f"[WARN]  TTS | LMNT re-clone also failed for {u[:8]} — using EL default")
+                                except Exception as e:
+                                    print(f"[WARN]  TTS | LMNT re-clone error for {u[:8]}: {e}")
+                        threading.Thread(target=_reclone, daemon=True).start()
                     changed = True
 
                 if changed:
@@ -276,6 +331,8 @@ def get_company_db_url(user_id: str) -> Optional[str]:
 
     # User not preloaded (e.g. new business registered after startup) — fetch live
     cfg = _fetch_config_for_user(user_id)
+    if cfg.get("error"):
+        return None  # transient network error — don't cache, return None safely
     with _config_lock:
         _config_store[user_id] = cfg
     if cfg["db_url"]:
@@ -292,6 +349,8 @@ def get_audio_url(user_id: str) -> Optional[str]:
         if user_id in _config_store:
             return _config_store[user_id].get("audio_url")
     cfg = _fetch_config_for_user(user_id)
+    if cfg.get("error"):
+        return None  # transient network error — don't cache
     with _config_lock:
         _config_store[user_id] = cfg
     return cfg["audio_url"]
@@ -342,15 +401,26 @@ def needs_db_lookup(question: str, conversation_context: str = "") -> bool:
         llm    = _get_llm(0)
         prompt = ChatPromptTemplate.from_template(
             "Does the customer's latest message (read in context of the conversation) "
-            "require looking up personal or account-specific information from a database?\n"
-            "Examples that DO: asking about order status, delivery, invoice, payment, "
-            "account balance, purchased product, booking, subscription, tracking. "
-            "Also YES when the customer is responding with an ID/number/email that "
-            "the agent just asked for (e.g. agent asked 'what is your order ID?' and "
-            "customer replied 'A233Q' or just digits — that is a DB lookup trigger).\n"
-            "Examples that do NOT: general product questions, pricing, business hours, "
-            "greetings, complaints about quality.\n\n"
-            "The message may be in any language. Evaluate intent, not words.\n"
+            "require looking up personal or account-specific information from a database?\n\n"
+            "Examples that ARE a DB lookup (answer YES):\n"
+            "- Asking about order status, delivery status, shipment, tracking\n"
+            "- Saying they haven't received their order / product not delivered yet\n"
+            "- Asking where their order/package/product is\n"
+            "- Asking when their order will arrive / expected delivery\n"
+            "- Asking about an invoice, payment, account balance, subscription, booking\n"
+            "- Asking about a specific purchased product, return status, refund status\n"
+            "- Providing an ID/number/email/name AFTER the agent asked for it\n"
+            "  (e.g. agent asked 'what is your order ID?' and customer replied 'A233Q'\n"
+            "   or just digits/letters — that is a DB lookup trigger)\n"
+            "- Any complaint or question that requires knowing the customer's specific record\n\n"
+            "Examples that are NOT a DB lookup (answer NO):\n"
+            "- General product questions, pricing, business hours, store location\n"
+            "- General return/refund policy questions (not about a specific order)\n"
+            "- General payment method questions\n"
+            "- Greetings, small talk, off-topic messages\n"
+            "- Complaints about product quality in general (not a specific order)\n\n"
+            "The message may be in ANY language (Urdu, Arabic, Hindi, English, etc.). "
+            "Evaluate intent, not specific words.\n"
             "{ctx_block}"
             "Customer's latest message: \"{question}\"\n\n"
             "Reply with exactly one word: YES or NO."
@@ -385,9 +455,8 @@ def get_db_schema_hint(db_url: str) -> str:
             _schema_hint_cache[db_url] = ""
         return ""
 
-    client = None
     try:
-        client = MongoClient(db_url, serverSelectionTimeoutMS=3000)
+        client = _get_mongo_client(db_url)
         db     = _resolve_mongo_db(client)
         if db is None:
             result = ""
@@ -408,12 +477,6 @@ def get_db_schema_hint(db_url: str) -> str:
     except Exception as e:
         print(f"[DB]   Schema hint error: {e}")
         return ""
-    finally:
-        if client:
-            try:
-                client.close()
-            except Exception:
-                pass
 
 
 # ── MongoDB query ──────────────────────────────────────────────────────────────
@@ -422,9 +485,8 @@ def _query_mongodb(db_url: str, user_question: str) -> str:
     from langchain_core.output_parsers import StrOutputParser
     from langchain_core.prompts import ChatPromptTemplate
 
-    client = None
     try:
-        client = MongoClient(db_url, serverSelectionTimeoutMS=5000)
+        client = _get_mongo_client(db_url)
         db     = _resolve_mongo_db(client)
         if db is None:
             print("⚠️  No usable database found in company MongoDB URI")
@@ -457,30 +519,45 @@ def _query_mongodb(db_url: str, user_question: str) -> str:
                 pass
 
         prompt = ChatPromptTemplate.from_template("""
-You are a MongoDB query generator.
+You are a MongoDB query generator. Extract ONE concrete identifier value \
+from the conversation and produce a query filter.
+
 Available collections: {collections}
 
 DATABASE SCHEMA (collection: field1, field2, ...):
 {schema}
 
-Conversation context (includes customer identifier values):
+Conversation:
 {question}
 
 Respond ONLY with valid JSON (no markdown, no explanation):
 {{"collection": "name", "filter": {{}}, "projection": {{}}, "limit": 5}}
 
-CRITICAL RULES:
-- You MUST filter by a customer identifier field (e.g. email, phone, orderId,
-  order_id, userId, customerId, name). Extract the identifier VALUE from the
-  conversation context and use it in the filter.
-- NEVER build a filter using only status, category, or non-identifier fields
-  without also including a customer identifier.
-- The conversation context may be in ANY language. Extract identifier values
-  (numbers, emails, names) verbatim — they are language-neutral.
-- Numeric IDs appear as digits in any script; preserve them exactly.
-- Pick the most relevant collection for the customer's question.
-- If no customer identifier was provided and no relevant collection exists:
-  use {{"collection": "none"}}
+STRICT RULES:
+
+RULE 1 — IDENTIFIER VALUE ONLY.
+A valid identifier is: an email address, a phone number, an order/invoice/tracking ID \
+(letters+digits), or a person's name that was explicitly stated.
+Examples of valid: "A233Q", "ali@example.com", "+923001234567", "Ali Khan", "ORD-9921".
+
+RULE 2 — NEVER USE DESCRIPTIVE OR STATUS TEXT AS A FILTER VALUE.
+INVALID filter values (reject these completely — they are descriptions, not identifiers):
+- Any word meaning "order", "product", "delivery", "status", "not delivered", "undelivered"
+- Any complaint word or question phrase in ANY language
+- Urdu/Arabic/Hindi translations of status words (e.g. "نہیں", "دلیور نہیں", "ابھی تک")
+- WRONG: {{"delivery_status": "نہیں"}}  WRONG: {{"status": "not delivered"}}
+- WRONG: {{"product": "order"}}
+
+RULE 3 — NO IDENTIFIER FOUND = NO QUERY.
+If the conversation has NO concrete identifier (only complaint/question text), \
+return {{"collection": "none"}}. Do NOT guess or invent a filter.
+
+RULE 4 — IDENTIFIERS ARE LANGUAGE-NEUTRAL.
+The conversation may be in any language. Email, phone number, order ID, name — \
+extract them exactly as they appear in the text, verbatim.
+
+RULE 5 — USE SCHEMA FIELD NAMES.
+Match the identifier to the correct field name from the schema above.
 """)
 
         raw = (prompt | llm | StrOutputParser()).invoke({
@@ -501,6 +578,18 @@ CRITICAL RULES:
             print(f"[DB]   collection '{collection}' not found in {collections}")
             return ""
 
+        # Guard: reject filters whose VALUES contain non-ASCII text (Urdu/Arabic/Hindi
+        # complaint words). Identifier values are always ASCII (email, phone, order ID).
+        # Non-ASCII filter values mean the LLM extracted a complaint phrase, not an ID.
+        _filter = query_obj.get("filter", {})
+        _bad_filter = any(
+            isinstance(v, str) and any(ord(ch) > 0x024F for ch in v)
+            for v in _filter.values()
+        )
+        if _bad_filter:
+            print(f"[DB]   Filter rejected — non-ASCII value detected (description, not identifier): {_filter}")
+            return ""
+
         results = list(
             db[collection]
             .find(query_obj.get("filter", {}), query_obj.get("projection") or None)
@@ -512,19 +601,70 @@ CRITICAL RULES:
             return "NO_RECORDS"
 
         def clean(doc):
-            return {k: str(v) if isinstance(v, ObjectId) else v for k, v in doc.items()}
+            result = {}
+            for k, v in doc.items():
+                if isinstance(v, ObjectId):
+                    result[k] = str(v)
+                elif isinstance(v, dict) and "$date" in v:
+                    # MongoDB extended JSON date → plain ISO string
+                    result[k] = str(v["$date"])
+                else:
+                    result[k] = v
+            return result
 
-        return json.dumps([clean(r) for r in results], indent=2, default=str)
+        cleaned_results = [clean(r) for r in results]
+
+        # Cross-collection join: if the result has a userId-like field and a
+        # separate users/customers/accounts collection exists, fetch the owner's
+        # record so the agent can verify the caller's identity before sharing data.
+        # This is generic — works for any DB schema that has a reference field.
+        _USER_COLLECTIONS = ("users", "customers", "accounts", "members", "clients")
+        _USER_REF_FIELDS  = ("userId", "user_id", "customerId", "customer_id",
+                              "accountId", "account_id", "memberId", "member_id",
+                              "clientId", "client_id", "ownerId", "owner_id")
+
+        user_collection = next((c for c in _USER_COLLECTIONS if c in collections and c != collection), None)
+        if user_collection:
+            # Find the first result that has a user-reference field
+            ref_value = None
+            ref_field  = None
+            for rec in cleaned_results:
+                for f in _USER_REF_FIELDS:
+                    if f in rec and rec[f]:
+                        ref_value = rec[f]
+                        ref_field = f
+                        break
+                if ref_value:
+                    break
+
+            if ref_value is not None:
+                try:
+                    # Try matching by the same field name or common id fields
+                    user_doc = (
+                        db[user_collection].find_one({ref_field: ref_value})
+                        or db[user_collection].find_one({"userId": ref_value})
+                        or db[user_collection].find_one({"user_id": ref_value})
+                    )
+                    if user_doc:
+                        user_record = clean(user_doc)
+                        print(f"[DB]   Cross-join: found user record in '{user_collection}' "
+                              f"for {ref_field}={ref_value}")
+                        # Return a combined payload with a clear section marker so
+                        # the generate node knows to ask for identity verification.
+                        combined = {
+                            "order_data":   cleaned_results,
+                            "user_data":    user_record,
+                            "_verify_identity": True,
+                        }
+                        return json.dumps(combined, indent=2, default=str)
+                except Exception as e:
+                    print(f"[DB]   Cross-join error: {e} — returning primary results only")
+
+        return json.dumps(cleaned_results, indent=2, default=str)
 
     except Exception as e:
         print(f"⚠️  MongoDB query error: {e}")
         return ""
-    finally:
-        if client:
-            try:
-                client.close()
-            except Exception:
-                pass
 
 
 # ── SQL query ──────────────────────────────────────────────────────────────────

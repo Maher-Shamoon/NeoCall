@@ -1,7 +1,8 @@
 # brain/tts.py
 """
 TTS: ElevenLabs streaming API (elevenlabs v2+)
-- Streams PCM audio as it arrives
+- Model: eleven_flash_v2_5 (~75ms latency, purpose-built for real-time agents)
+- Streams PCM audio as it arrives with optimize_streaming_latency=4
 - ElevenLabs client reused per voice_id (no re-init per call)
 - Voice cloning via IVC: cached in-memory per user_id
 - Output: 320-byte PCM16 frames @ 8 kHz for Twilio
@@ -261,34 +262,67 @@ def _split_sentences(text: str) -> list[str]:
 
 # ── ElevenLabs synthesis ───────────────────────────────────────────────────────
 
-# ElevenLabs eleven_turbo_v2_5 accepts only these language_code values.
-# Urdu (ur) and Hindi (hi) are NOT in the supported list — omitting language_code
-# for those lets ElevenLabs auto-detect from the script, which works correctly.
+# eleven_flash_v2_5 supported language codes (32 languages, confirmed from EL docs).
+# Source: https://elevenlabs.io/docs/overview/models
+# Languages NOT in this set (e.g. Urdu) must omit language_code entirely —
+# ElevenLabs auto-detects from the text/script, which works correctly for Urdu.
 _EL_SUPPORTED_LANG_CODES = frozenset({
-    "en", "ar", "zh", "cs", "da", "nl", "fi", "fr", "de",
-    "el", "id", "it", "ja", "ko", "ms", "no", "pl", "pt",
-    "ro", "ru", "sk", "es", "sv", "ta", "tr", "uk", "vi",
+    "en",   # English
+    "ar",   # Arabic
+    "zh",   # Chinese (Mandarin)
+    "de",   # German
+    "hi",   # Hindi
+    "fr",   # French
+    "ko",   # Korean
+    "pt",   # Portuguese
+    "it",   # Italian
+    "es",   # Spanish
+    "id",   # Indonesian
+    "nl",   # Dutch
+    "tr",   # Turkish
+    "fil",  # Filipino / Tagalog
+    "pl",   # Polish
+    "sv",   # Swedish
+    "bg",   # Bulgarian
+    "ro",   # Romanian
+    "cs",   # Czech
+    "el",   # Greek
+    "fi",   # Finnish
+    "hr",   # Croatian
+    "ms",   # Malay
+    "sk",   # Slovak
+    "da",   # Danish
+    "ta",   # Tamil
+    "uk",   # Ukrainian
+    "ru",   # Russian
+    "hu",   # Hungarian
+    "no",   # Norwegian
+    "vi",   # Vietnamese
+    "ja",   # Japanese
 })
 
-# Map internal lang codes to ElevenLabs BCP-47 codes where they differ.
-# Full names (e.g. "English", "Urdu") are normalized by _get_el_lang_code.
+# Map full language names and aliases → ISO/BCP-47 codes used by ElevenLabs.
+# "tl" (Deepgram/internal code for Tagalog) → "fil" (ElevenLabs uses "fil").
+# "ur" (Urdu) is intentionally absent from _EL_SUPPORTED_LANG_CODES so it returns None.
 _LANG_ALIAS_TO_CODE = {
     "english":    "en",  "arabic":     "ar",  "chinese":    "zh",
     "mandarin":   "zh",  "french":     "fr",  "spanish":    "es",
     "german":     "de",  "portuguese": "pt",  "italian":    "it",
     "japanese":   "ja",  "hindi":      "hi",  "urdu":       "ur",
+    "tagalog":    "fil", "filipino":   "fil", "tl":         "fil",
+    "korean":     "ko",  "russian":    "ru",  "turkish":    "tr",
+    "dutch":      "nl",  "polish":     "pl",  "swedish":    "sv",
+    "thai":       "th",  "vietnamese": "vi",  "ukrainian":  "uk",
 }
 
 
 def _get_el_lang_code(language: str) -> Optional[str]:
     """
     Return the ElevenLabs language_code for the given language, or None if
-    the model does not support an explicit code for that language.
-    Passing None omits language_code from the API call — ElevenLabs will
-    auto-detect from the text, which works well for Urdu, Hindi, etc.
+    eleven_flash_v2_5 does not support an explicit code for it.
+    None means the language requires eleven_multilingual_v2 instead.
     """
     raw = (language or "en").strip().lower().split("-")[0]
-    # Resolve full names → codes
     code = _LANG_ALIAS_TO_CODE.get(raw, raw)
     return code if code in _EL_SUPPORTED_LANG_CODES else None
 
@@ -299,28 +333,45 @@ def _synth_sentence_stream(
     stop_event: threading.Event,
     language:   str = "en",
 ) -> Generator[bytes, None, None]:
-    """Stream one sentence via ElevenLabs → raw PCM16 bytes at 8 kHz."""
-    client = _get_el_client()
+    """Stream one sentence via ElevenLabs → raw PCM16 bytes at 8 kHz.
 
+    Model selection:
+      eleven_flash_v2_5     — 32 supported languages (~75ms latency)
+      eleven_multilingual_v2 — all other languages (e.g. Urdu) that flash doesn't support.
+                               Slightly higher latency but correct pronunciation guaranteed.
+    """
+    client  = _get_el_client()
     el_lang = _get_el_lang_code(language)
+
+    # flash v2.5 only for its 32 supported languages; multilingual v2 for everything else.
+    # Using flash for an unsupported language omits language_code and relies on
+    # auto-detection, which is unreliable — multilingual v2 handles it properly.
+    if el_lang:
+        model_id = "eleven_flash_v2_5"
+    else:
+        model_id = "eleven_multilingual_v2"
 
     from elevenlabs import VoiceSettings
     stream_kwargs = dict(
         voice_id=voice_id,
         text=sentence,
-        model_id="eleven_turbo_v2_5",
+        model_id=model_id,
         output_format="pcm_8000",
         voice_settings=VoiceSettings(
-            stability=0.5,
-            similarity_boost=0.85,
+            stability=0.50,
+            similarity_boost=0.75,
             style=0.0,
-            use_speaker_boost=True,
+            use_speaker_boost=False,
         ),
     )
-    # Only pass language_code when ElevenLabs actually supports it.
-    # For Urdu/Hindi/etc., omitting it lets ElevenLabs auto-detect from script.
+
     if el_lang:
+        # flash v2.5: pass explicit language_code + streaming latency optimization
         stream_kwargs["language_code"] = el_lang
+        # optimize_streaming_latency=4: max reduction; safe because LLM output
+        # is already clean text (no abbreviations needing EL's text normalizer).
+        stream_kwargs["optimize_streaming_latency"] = 4
+    # multilingual v2 does not support optimize_streaming_latency or language_code
 
     audio_stream = client.text_to_speech.stream(**stream_kwargs)
 
@@ -366,23 +417,63 @@ class TTS:
         """
         Yield 320-byte PCM16 frames at 8 kHz.
 
-        Voice priority:
-          1. Cloned voice (audio_url set) — cached after first clone
-          2. ELEVENLABS_VOICE_<LANG> env override
-          3. ELEVENLABS_DEFAULT_VOICE_ID global default
+        Voice priority (when audio_url is set):
+          1. ElevenLabs cloned voice (IVC) — cached after first clone
+          2. LMNT cloned voice — fallback when ElevenLabs IVC unavailable
+          3. ElevenLabs default voice — final fallback (no clone at all)
+
+        When audio_url is NOT set:
+          → ElevenLabs default voice (lang override or global default)
         """
         if not text or not text.strip():
             return
 
-        # Resolve voice
-        voice_id = None
+        # ── Voice resolution ──────────────────────────────────────────────────
+        use_lmnt     = False
+        lmnt_voice   = None
+        el_voice_id  = None
+
         if audio_url and user_id:
+            # Try ElevenLabs IVC first
+            el_plan_blocked = _voice_clone_cache.get(user_id) == _CLONE_PLAN_ERROR
+            if not el_plan_blocked:
+                try:
+                    el_voice_id = _get_or_create_cloned_voice(user_id, audio_url)
+                except Exception as e:
+                    log.warning("EL clone lookup error: %s", e)
+
+            if not el_voice_id:
+                # ElevenLabs clone unavailable — try LMNT
+                try:
+                    from brain.tts_lmnt import (
+                        get_or_create_lmnt_voice,
+                        stream_lmnt_8k_pcm,
+                        LMNT_CLONE_ERROR,
+                        _lmnt_clone_cache,
+                    )
+                    lmnt_blocked = _lmnt_clone_cache.get(user_id) == LMNT_CLONE_ERROR
+                    if not lmnt_blocked:
+                        lmnt_voice = get_or_create_lmnt_voice(user_id, audio_url)
+                    if lmnt_voice:
+                        use_lmnt = True
+                        print(f"[TTS]  Using LMNT cloned voice for user {user_id[:8]}")
+                    else:
+                        print(f"[TTS]  Both EL+LMNT clones unavailable — using EL default voice")
+                except Exception as e:
+                    log.warning("LMNT clone lookup error: %s — using EL default", e)
+
+        # ── LMNT path (cloned voice via LMNT) ────────────────────────────────
+        if use_lmnt and lmnt_voice:
             try:
-                voice_id = _get_or_create_cloned_voice(user_id, audio_url)
+                _stop = threading.Event()
+                yield from stream_lmnt_8k_pcm(text, lmnt_voice, language, _stop)
+                return
             except Exception as e:
-                log.warning("Voice clone lookup error: %s — using default", e)
-        if not voice_id:
-            voice_id = _get_voice_for_language(language)
+                log.error("LMNT stream failed: %s — falling back to EL default", e)
+                # Fall through to ElevenLabs default below
+
+        # ── ElevenLabs path (cloned or default voice) ─────────────────────────
+        voice_id = el_voice_id or _get_voice_for_language(language)
 
         sentences  = _split_sentences(text)
         # Queue sized to buffer ~4 seconds of audio ahead of playback

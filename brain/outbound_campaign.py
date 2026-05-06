@@ -530,7 +530,7 @@ async def _call_with_retry(contact: dict, business_number: str,
 
             # ── Poll for terminal status (non-blocking) ────────────────────
             TERMINAL = {"completed", "no_answer", "busy", "canceled", "failed"}
-            max_wait = 120
+            max_wait = 200   # was 120 — covers calls up to ~3 min before falling back
             waited   = 0
             terminal_status = ""
 
@@ -554,6 +554,7 @@ async def _call_with_retry(contact: dict, business_number: str,
                       f"(attempt {attempts}/{max_att}) — treating as no-answer")
 
             if terminal_status == "completed":
+                await _upd({"status": "completed", "failure_reason": None})
                 await _finalize()
                 return
 
@@ -911,16 +912,32 @@ def handle_status_callback(campaign_id: str, contact_id: str,
     if not doc or not doc.get("contacts"):
         return
 
-    current = doc["contacts"][0]
-    # Accept the callback only when the contact is actively in_progress.
-    # Stale callbacks (arriving after retry logic already moved the contact
-    # to rescheduled/failed) are silently dropped.
-    if current.get("status") != "in_progress":
+    current        = doc["contacts"][0]
+    current_status = current.get("status")
+
+    # Normal path: contact is in_progress — accept any terminal status.
+    # Special path: contact is rescheduled BUT the call_sid matches AND
+    # Twilio says "completed" — the poll loop timed out while the call was
+    # still running (calls longer than max_wait seconds hit this).
+    # In that case we must override rescheduled → completed so the call is
+    # not counted as a failed attempt and retried unnecessarily.
+    same_sid    = current.get("call_sid") == call_sid
+    overridable = (current_status == "rescheduled" and
+                   internal_status == "completed" and
+                   same_sid)
+
+    if current_status != "in_progress" and not overridable:
         print(f"[CAMP] Status callback ignored (contact {contact_id} is "
-              f"'{current.get('status')}', not in_progress) — SID: {call_sid}")
+              f"'{current_status}', not in_progress) — SID: {call_sid}")
         return
 
+    if overridable:
+        print(f"[CAMP] Overriding rescheduled → completed for contact {contact_id} "
+              f"(call lasted longer than poll window) — SID: {call_sid}")
+
     fields = {"status": internal_status}
+    if internal_status == "completed":
+        fields["failure_reason"] = None   # clear any prior failure_reason from earlier attempts
     if call_sid:
         fields["call_sid"] = call_sid
     if stream_sid:

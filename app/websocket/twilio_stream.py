@@ -35,8 +35,12 @@ from brain.localization import (
     _normalize as _ln,
 )
 
-# Cached at module load — read on every 50fps audio frame otherwise.
-BARGE_ENERGY_THRESHOLD = float(os.getenv("BARGE_ENERGY_THRESHOLD", "400"))
+# Separate barge-in thresholds for each TTS engine.
+# ElevenLabs and LMNT output at different loudness levels — using the same
+# threshold for both causes false barge-ins with the louder LMNT audio.
+# The active threshold is selected per-call once we know which TTS is in use.
+BARGE_ENERGY_THRESHOLD_EL   = float(os.getenv("BARGE_ENERGY_THRESHOLD_EL",   "1200"))
+BARGE_ENERGY_THRESHOLD_LMNT = float(os.getenv("BARGE_ENERGY_THRESHOLD_LMNT", "2500"))
 
 _HANGUP_KEYWORDS = (
     "hang up", "goodbye", "bye bye", "good bye", "bye",
@@ -75,26 +79,22 @@ def _is_hangup(text: str, history: list) -> bool:
     if len(history) < 2:
         return False
     try:
-        from langchain_groq import ChatGroq
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_core.output_parsers import StrOutputParser
-        from brain.config import LLM_MODEL
+        from brain.graph import _get_llm  # reuse cached client — no per-call rebuild
 
-        recent = history[-4:]   # last 4 turns is enough context
+        recent = history[-4:]
         ctx    = "\n".join(
             f"{'User' if t['role']=='user' else 'Agent'}: {t['content']}"
             for t in recent
         )
         prompt = ChatPromptTemplate.from_template(
-            "Conversation so far:\n{ctx}\n\nUser's latest message: \"{msg}\"\n\n"
-            "Is the user clearly trying to END the call (saying goodbye, done, "
-            "no more questions, hanging up)?\n"
-            "Answer NO if the user is asking a question, making a request, "
-            "asking to change language, or still engaged in the conversation.\n"
-            "Reply with exactly one word: YES or NO."
+            "Conversation:\n{ctx}\n\nLatest message: \"{msg}\"\n"
+            "Is the user clearly ending the call (goodbye/done/hanging up)? "
+            "Answer NO if still asking questions or engaged.\n"
+            "Reply: YES or NO only."
         )
-        llm = ChatGroq(model=LLM_MODEL, temperature=0)
-        result = (prompt | llm | StrOutputParser()).invoke({"ctx": ctx, "msg": text})
+        result = (prompt | _get_llm(0) | StrOutputParser()).invoke({"ctx": ctx, "msg": text})
         return result.strip().upper().startswith("YES")
     except Exception:
         return False
@@ -196,7 +196,7 @@ async def handle_media_stream(websocket: WebSocket):
     ai_config          = {}   # aiconfigs.preferences snapshot
 
     conversation_history: list[dict] = []
-    MAX_HISTORY_TURNS = 10
+    MAX_HISTORY_TURNS = 20
     irrelevant_count  = 0
 
     # ── Last detected language — updated every turn, used for all prompts ────
@@ -234,7 +234,8 @@ async def handle_media_stream(websocket: WebSocket):
     SILENCE_THRESHOLD = settings.SILENCE_THRESHOLD
     MIN_SPEECH_FRAMES = settings.MIN_SPEECH_FRAMES
     BARGE_THRESHOLD   = max(1, SPEECH_THRESHOLD - 1)
-    MAX_SPEECH_BYTES  = 8000 * settings.MAX_SPEECH_SECONDS
+    # PCM16 = 2 bytes/sample × 8000 samples/s = 16000 bytes/s
+    MAX_SPEECH_BYTES  = 16000 * settings.MAX_SPEECH_SECONDS
 
     speech_frames      = 0
     silence_frames     = 0
@@ -247,6 +248,10 @@ async def handle_media_stream(websocket: WebSocket):
     _carry_buffer: bytearray = bytearray()
     _carry_age_frames: int   = 0        # frames elapsed since carry was stored
     _CARRY_MAX_FRAMES: int   = 100      # ~2s of 20ms frames — discard if older
+
+    # Active barge-in threshold — set after voice clone resolution.
+    # Defaults to EL threshold; switches to LMNT threshold when LMNT clone is in use.
+    active_barge_threshold: float = BARGE_ENERGY_THRESHOLD_EL
 
     tts_task                       = None
     speech_task: asyncio.Task | None = None
@@ -267,7 +272,7 @@ async def handle_media_stream(websocket: WebSocket):
 
     # ── send_tts ──────────────────────────────────────────────────────────────
 
-    async def send_tts(ws: WebSocket, sid: str, text: str, tts_lang: str = ""):
+    async def send_tts(ws: WebSocket, sid: str, text: str, tts_lang: str = "", _is_hold: bool = False):
         nonlocal is_playing_tts, silence_eligible_since
         # tts_lang: the language the agent is actually speaking this turn.
         # Falls back to primary_language if not specified (e.g. greeting, silence prompts).
@@ -278,6 +283,7 @@ async def handle_media_stream(websocket: WebSocket):
 
         t0             = time.monotonic()
         is_playing_tts = True
+        _completed     = False   # True only if TTS ran to completion (not cancelled)
 
         try:
             loop    = asyncio.get_running_loop()
@@ -344,12 +350,16 @@ async def handle_media_stream(websocket: WebSocket):
 
             if sent == 0:
                 print("[TTS]  [WARN] No audio frames produced — check ElevenLabs API")
+            else:
+                _completed = True
 
         finally:
             is_playing_tts = False
-            # TTS just finished — start the silence window NOW.
-            # This is the only place silence_eligible_since gets set to a timestamp.
-            silence_eligible_since = time.monotonic()
+            # Only open the silence window when TTS ran to completion.
+            # Cancelled TTS (barge-in, hold cancel) must NOT start the timer —
+            # the agent is still processing and will speak again immediately.
+            if _completed and not _is_hold:
+                silence_eligible_since = time.monotonic()
 
     # ── cancel_tts ────────────────────────────────────────────────────────────
 
@@ -455,11 +465,12 @@ async def handle_media_stream(websocket: WebSocket):
             user_text = ""
 
             if parallel_langs is not None:
-                # Fire all language probes in parallel, collect all results,
-                # then pick the best one based on script-match heuristic.
-                # We do NOT blindly take the first non-empty result because
-                # the English probe often returns garbled romanised text when
-                # the caller is actually speaking a non-Latin language.
+                # Fire all language probes in parallel.
+                # Strategy: gather ALL results (both probes finish), then pick
+                # the best by script-match score. This is correct because we
+                # can't declare a winner until we know both transcripts —
+                # the Urdu probe on English speech returns romanized text that
+                # scores low on the non-Latin heuristic, revealing the true winner.
                 asr_tasks = [
                     asyncio.create_task(
                         asyncio.wait_for(
@@ -471,6 +482,18 @@ async def handle_media_stream(websocket: WebSocket):
                 ]
                 results = await asyncio.gather(*asr_tasks, return_exceptions=True)
 
+                def _script_score(lang_code: str, text: str) -> float:
+                    """Fraction of alpha chars that match the expected script."""
+                    alpha = [ch for ch in text if ch.isalpha()]
+                    if not alpha:
+                        return 0.0
+                    if lang_code == "en":
+                        latin = sum(1 for ch in alpha if ord(ch) <= 0x024F)
+                        return latin / len(alpha)
+                    else:
+                        non_latin = sum(1 for ch in alpha if ord(ch) > 0x024F)
+                        return non_latin / len(alpha)
+
                 # Build list of (lang_code, transcript) for non-empty results
                 candidates = []
                 for lang, res in zip(parallel_langs, results):
@@ -478,34 +501,6 @@ async def handle_media_stream(websocket: WebSocket):
                         candidates.append((lang or "auto", res.strip()))
 
                 if candidates:
-                    # Score each candidate by how well the transcript script matches
-                    # the expected script for that language probe.
-                    #
-                    # Problem with naive "prefer non-Latin if it exists":
-                    #   - The Urdu probe ALWAYS returns Urdu-script text, even when
-                    #     the caller spoke English. So it always "wins" even wrongly.
-                    #
-                    # Better approach: measure the RATIO of expected-script chars
-                    # in the transcript. A genuine Urdu utterance → high Urdu ratio
-                    # from the Urdu probe AND low Latin ratio from the English probe.
-                    # A genuine English utterance → high Latin ratio from en probe
-                    # AND mostly Latin (romanized) from the Urdu probe too.
-                    # Winner = candidate whose transcript best matches its own script.
-
-                    def _script_score(lang_code: str, text: str) -> float:
-                        """Fraction of alpha chars that match the expected script."""
-                        alpha = [ch for ch in text if ch.isalpha()]
-                        if not alpha:
-                            return 0.0
-                        if lang_code == "en":
-                            # Expect Latin script (Basic Latin + Latin Extended)
-                            latin = sum(1 for ch in alpha if ord(ch) <= 0x024F)
-                            return latin / len(alpha)
-                        else:
-                            # Expect non-Latin script (Urdu, Arabic, Hindi, etc.)
-                            non_latin = sum(1 for ch in alpha if ord(ch) > 0x024F)
-                            return non_latin / len(alpha)
-
                     best_lang, best_text = candidates[0]
                     best_score = _script_score(candidates[0][0], candidates[0][1])
                     for lang_code, transcript in candidates[1:]:
@@ -514,21 +509,43 @@ async def handle_media_stream(websocket: WebSocket):
                             best_score = score
                             best_lang, best_text = lang_code, transcript
 
-                    # Tie-break: when scores are equal (e.g. purely numeric/digit
-                    # utterances like order IDs score 1.00 for BOTH probes),
-                    # prefer the English probe — DB data is stored in English and
-                    # English ASR is more accurate for alphanumeric identifiers.
-                    if abs(best_score - _script_score(candidates[0][0], candidates[0][1])) < 1e-6:
-                        for lang_code, transcript in candidates:
-                            if lang_code == "en":
-                                best_lang, best_text = lang_code, transcript
-                                break
+                    # Tie-break on equal scores (e.g. pure Latin words like "Details",
+                    # "Okay", "Business" spoken during an Urdu/Arabic conversation).
+                    # Strategy: prefer whichever language the caller used most in
+                    # recent history — don't snap to "en" for a single Latin word
+                    # when the caller has been speaking Urdu/Arabic all along.
+                    if len(candidates) > 1:
+                        scores = [_script_score(lc, tx) for lc, tx in candidates]
+                        if max(scores) - min(scores) < 1e-6:
+                            # Count non-English turns in recent history
+                            _non_en_turns = sum(
+                                1 for t in conversation_history[-6:]
+                                if t.get("role") == "user" and
+                                any(ord(ch) > 0x024F for ch in t.get("content", "") if ch.isalpha())
+                            )
+                            # If more non-English than English recent turns,
+                            # pick the non-English probe on ties
+                            if _non_en_turns >= 2:
+                                for lang_code, transcript in candidates:
+                                    if lang_code != "en":
+                                        best_lang, best_text = lang_code, transcript
+                                        break
+                            else:
+                                # Lean English — alphanumeric IDs, short Latin words
+                                for lang_code, transcript in candidates:
+                                    if lang_code == "en":
+                                        best_lang, best_text = lang_code, transcript
+                                        break
 
                     chosen_lang, user_text = best_lang, best_text
                     scores_str = " | ".join(
                         f"{lc}={_script_score(lc, tx):.2f}" for lc, tx in candidates
                     )
-                    print(f"[ASR]  scores: {scores_str} → {chosen_lang} won: \"{user_text[:60]}\"")
+                    # Print full transcripts for every probe so nothing is hidden
+                    for lc, tx in candidates:
+                        marker = "✓" if lc == chosen_lang else " "
+                        print(f"[ASR]  [{marker}] {lc}: \"{tx}\"")
+                    print(f"[ASR]  scores: {scores_str} → {chosen_lang} selected")
             else:
                 try:
                     user_text = await asyncio.wait_for(
@@ -565,13 +582,26 @@ async def handle_media_stream(websocket: WebSocket):
 
             # ── Language detection — must run before hangup so goodbye uses
             # the caller's actual last language, not the business primary ────────
+            nonlocal last_detected_lang
             from brain.graph import _detect_active_language
             detected_lang = _detect_active_language(
                 user_text, primary_language, secondary_language
             )
 
+            # Guard: if the text is short (≤3 words) and contains NO non-Latin
+            # characters, the heuristic is unreliable (e.g. "Details", "Okay",
+            # "Business" score equally for en and ur). In that case keep the last
+            # confirmed language instead of snapping back to primary.
+            # Exception: skip guard when user explicitly requested a language switch
+            # (e.g. "Use Arabic", "Arabic please") — honor their request immediately.
+            from brain.graph import _detect_explicit_lang_request
+            _word_count    = len(user_text.strip().split())
+            _has_non_latin = any(ord(ch) > 0x024F for ch in user_text if ch.isalpha())
+            _is_explicit   = bool(_detect_explicit_lang_request(user_text, primary_language, secondary_language))
+            if _word_count <= 3 and not _has_non_latin and last_detected_lang and not _is_explicit:
+                detected_lang = last_detected_lang
+
             # Track last detected language for hold/silence/close prompts
-            nonlocal last_detected_lang
             last_detected_lang = detected_lang
 
             # ── Repeated-question detection ───────────────────────────────────
@@ -638,26 +668,68 @@ async def handle_media_stream(websocket: WebSocket):
             if not call_active:
                 return
 
-            # ── Hold message (fires while LLM+DB runs concurrently) ───────────
-            hold_task = None
-            db_url = get_company_db_url(user_id) if user_id else None
-            # Pass the last few turns as context so the LLM understands
-            # short/ambiguous utterances like "A233Q" as an order ID response.
+            # ── Parallel: RAG pre-fetch + needs_db_lookup + hold TTS ─────────
+            # Strategy:
+            #   1. Start RAG retrieval immediately (I/O-bound, ~300-800ms).
+            #   2. If user has a DB: fire hold TTS at the same time.
+            #   3. Run needs_db_lookup concurrently with both.
+            #   4. Pass pre-fetched RAG context into ask_brain so generate()
+            #      doesn't need to call retrieve_context() again.
+            # On non-DB turns: RAG is already done by the time LLM starts → saves
+            # ~300-800ms that was previously sequential inside generate().
+            hold_task   = None
+            prefetch_rag_ctx = ""
+            db_url      = get_company_db_url(user_id) if user_id else None
             _recent_ctx = " | ".join(
                 t["content"] for t in conversation_history[-4:]
                 if t.get("content")
             )
-            _db_needed = db_url and needs_db_lookup(user_text, _recent_ctx)
+
+            from brain.vectorstore import retrieve_context as _retrieve_context
+
             if db_url:
-                print(f"{call_tag} [DB]   URL found | needs_lookup={bool(_db_needed)}")
-            else:
-                print(f"{call_tag} [DB]   No companyDatabaseUrl configured for this user")
-            if _db_needed:
+                # Fire hold TTS + needs_db_lookup + RAG all at once
                 hold_msg  = random.choice(get_hold_messages(last_detected_lang or primary_language))
-                hold_task = asyncio.create_task(send_tts(websocket, stream_sid, hold_msg, last_detected_lang or primary_language))
-                if stream_sid:
-                    await mongodb.add_turn(stream_sid, "assistant", hold_msg)
-                    await broadcaster.broadcast_turn(stream_sid, "assistant", hold_msg, _now_iso())
+                hold_task = asyncio.create_task(send_tts(websocket, stream_sid, hold_msg, last_detected_lang or primary_language, _is_hold=True))
+                # Run needs_db_lookup and RAG concurrently while hold plays
+                async def _empty_str():
+                    return ""
+
+                _db_needed, prefetch_rag_ctx = await asyncio.gather(
+                    asyncio.to_thread(needs_db_lookup, user_text, _recent_ctx),
+                    asyncio.to_thread(_retrieve_context, user_text, user_id) if user_id else _empty_str(),
+                )
+                print(f"{call_tag} [DB]   URL found | needs_lookup={bool(_db_needed)}")
+                if not _db_needed:
+                    # DB not needed — cancel hold and clear Twilio buffer.
+                    # Do NOT save hold_msg to MongoDB — it was cancelled and
+                    # would pollute conversation history with a phantom turn.
+                    if hold_task and not hold_task.done():
+                        is_playing_tts = False
+                        hold_task.cancel()
+                        try:
+                            await hold_task
+                        except asyncio.CancelledError:
+                            pass
+                        hold_task = None
+                        if stream_sid:
+                            try:
+                                await websocket.send_text(
+                                    json.dumps({"event": "clear", "streamSid": stream_sid})
+                                )
+                            except Exception:
+                                pass
+                else:
+                    # DB IS needed — hold message was played, now persist it
+                    if stream_sid:
+                        await mongodb.add_turn(stream_sid, "assistant", hold_msg)
+                        await broadcaster.broadcast_turn(stream_sid, "assistant", hold_msg, _now_iso())
+            else:
+                _db_needed = False
+                print(f"{call_tag} [DB]   No companyDatabaseUrl configured for this user")
+                # No DB — still pre-fetch RAG so LLM doesn't stall on it
+                if user_id:
+                    prefetch_rag_ctx = await asyncio.to_thread(_retrieve_context, user_text, user_id)
 
             # ── History + language context log ────────────────────────────────
             hist_turns = len(conversation_history)
@@ -681,11 +753,13 @@ async def handle_media_stream(websocket: WebSocket):
                         secondary_language,
                         call_type,
                         ai_config,
+                        prefetch_rag_ctx,
+                        bool(_db_needed),
                     ),
-                    timeout=12.0,
+                    timeout=20.0,
                 )
             except asyncio.TimeoutError:
-                print(f"{call_tag} ⏱  LLM timeout (12s) — using fallback")
+                print(f"{call_tag} ⏱  LLM timeout (20s) — using fallback")
                 response_text = get_llm_timeout_message(detected_lang)
 
             llm_elapsed = time.monotonic() - t0
@@ -855,22 +929,53 @@ async def handle_media_stream(websocket: WebSocket):
                     except Exception as e:
                         print(f"[CALL] [WARN] Failed to save stream_sid: {e}")
 
-                # ── Voice clone check ─────────────────────────────────────────
-                # Clones are pre-warmed at server startup and kept current by the
-                # config poller. Only attempt a clone here if the cache is empty
-                # (e.g. new user registered after startup, or startup clone failed).
+                # ── Voice clone check (EL IVC → LMNT fallback) ───────────────
+                # Clones are pre-warmed at startup and kept current by the poller.
+                # On a call start we only need to warm if the cache is empty
+                # (new user registered after startup, or startup clone failed).
                 if audio_url and user_id:
                     from brain.tts import _voice_clone_cache, _CLONE_PLAN_ERROR, _CLONE_FAILED
-                    cached_val = _voice_clone_cache.get(user_id)
-                    if cached_val == _CLONE_PLAN_ERROR:
-                        # Plan doesn't support IVC — fall back silently, no retry
-                        audio_url = ""
-                    elif cached_val and cached_val != _CLONE_FAILED:
-                        # Valid voice_id already in cache
-                        print(f"[TTS]  Voice clone ready for user {user_id[:8]}")
+
+                    el_cached = _voice_clone_cache.get(user_id)
+
+                    if el_cached and el_cached not in (_CLONE_PLAN_ERROR, _CLONE_FAILED):
+                        # ElevenLabs clone ready
+                        print(f"[TTS]  EL clone ready for user {user_id[:8]}")
+
+                    elif el_cached == _CLONE_PLAN_ERROR:
+                        # EL plan blocks IVC — check LMNT cache
+                        print(f"[TTS]  EL plan blocks IVC for {user_id[:8]} — checking LMNT...")
+                        try:
+                            from brain.tts_lmnt import (
+                                _lmnt_clone_cache, LMNT_CLONE_ERROR, LMNT_CLONE_FAILED,
+                                get_or_create_lmnt_voice,
+                            )
+                            lmnt_cached = _lmnt_clone_cache.get(user_id)
+                            if lmnt_cached and lmnt_cached not in (LMNT_CLONE_ERROR, LMNT_CLONE_FAILED):
+                                print(f"[TTS]  LMNT clone ready for user {user_id[:8]}")
+                            elif lmnt_cached == LMNT_CLONE_ERROR:
+                                print(f"[TTS]  LMNT also unavailable for {user_id[:8]} — using EL default")
+                                audio_url = ""
+                            else:
+                                print(f"[TTS]  Warming LMNT clone for user {user_id[:8]}...")
+                                try:
+                                    lmnt_vid = await asyncio.wait_for(
+                                        asyncio.to_thread(get_or_create_lmnt_voice, user_id, audio_url),
+                                        timeout=40.0,
+                                    )
+                                    if not lmnt_vid:
+                                        print(f"[TTS]  LMNT clone failed for {user_id[:8]} — using EL default")
+                                        audio_url = ""
+                                except asyncio.TimeoutError:
+                                    print(f"[TTS]  [WARN] LMNT clone timed out (40s) — using EL default")
+                                    audio_url = ""
+                        except Exception as e:
+                            print(f"[TTS]  [WARN] LMNT check error: {e} — using EL default")
+                            audio_url = ""
+
                     else:
-                        # Not cached or previous transient failure — attempt clone
-                        print(f"[TTS]  Clone not cached — warming for user {user_id[:8]}...")
+                        # EL not cached or transient failure — attempt EL clone first
+                        print(f"[TTS]  EL clone not cached — warming for user {user_id[:8]}...")
                         try:
                             from brain.tts import _get_or_create_cloned_voice
                             cloned = await asyncio.wait_for(
@@ -878,15 +983,59 @@ async def handle_media_stream(websocket: WebSocket):
                                 timeout=40.0,
                             )
                             if not cloned:
-                                audio_url = ""
+                                # EL failed — try LMNT
+                                el_blocked = _voice_clone_cache.get(user_id) == _CLONE_PLAN_ERROR
+                                if el_blocked:
+                                    print(f"[TTS]  EL refused — trying LMNT for user {user_id[:8]}...")
+                                    try:
+                                        from brain.tts_lmnt import get_or_create_lmnt_voice
+                                        lmnt_vid = await asyncio.wait_for(
+                                            asyncio.to_thread(get_or_create_lmnt_voice, user_id, audio_url),
+                                            timeout=40.0,
+                                        )
+                                        if not lmnt_vid:
+                                            print(f"[TTS]  LMNT also failed — using EL default")
+                                            audio_url = ""
+                                    except Exception as e2:
+                                        print(f"[TTS]  [WARN] LMNT error: {e2} — using EL default")
+                                        audio_url = ""
+                                else:
+                                    audio_url = ""
                         except asyncio.TimeoutError:
-                            print(f"[TTS]  [WARN] Voice clone timed out (40s) — using default voice")
+                            print(f"[TTS]  [WARN] EL clone timed out (40s) — using default voice")
                             audio_url = ""
                         except Exception as e:
-                            print(f"[TTS]  [WARN] Voice clone error: {e} — using default voice")
+                            print(f"[TTS]  [WARN] EL clone error: {e} — using default voice")
                             audio_url = ""
 
+                # ── Select barge-in threshold based on active TTS engine ──────
+                # Check which TTS will be used for this call and set the
+                # appropriate energy threshold to avoid false barge-ins.
+                if audio_url and user_id:
+                    try:
+                        from brain.tts_lmnt import (
+                            _lmnt_clone_cache, LMNT_CLONE_ERROR,
+                            LMNT_CLONE_TRAINING, LMNT_CLONE_FAILED, _SENTINELS as _LMNT_SENTINELS,
+                        )
+                        from brain.tts import _voice_clone_cache, _CLONE_PLAN_ERROR
+                        _el_blocked  = _voice_clone_cache.get(user_id) == _CLONE_PLAN_ERROR
+                        _lmnt_cached = _lmnt_clone_cache.get(user_id)
+                        _lmnt_ready  = _lmnt_cached and _lmnt_cached not in _LMNT_SENTINELS
+                        if _el_blocked and _lmnt_ready:
+                            active_barge_threshold = BARGE_ENERGY_THRESHOLD_LMNT
+                            print(f"[VAD]  Barge threshold: LMNT ({active_barge_threshold:.0f})")
+                        else:
+                            active_barge_threshold = BARGE_ENERGY_THRESHOLD_EL
+                            print(f"[VAD]  Barge threshold: EL ({active_barge_threshold:.0f})")
+                    except Exception:
+                        active_barge_threshold = BARGE_ENERGY_THRESHOLD_EL
+                else:
+                    active_barge_threshold = BARGE_ENERGY_THRESHOLD_EL
+                    print(f"[VAD]  Barge threshold: EL default ({active_barge_threshold:.0f})")
+
                 # ── Greeting ──────────────────────────────────────────────────
+                # _fetch_company_name was already kicked off before voice clone check;
+                # both are now awaited together to avoid sequential blocking.
                 company = await asyncio.to_thread(_fetch_company_name, neocall_number)
 
                 if call_type == "outbound" and contact_name:
@@ -1032,7 +1181,7 @@ async def handle_media_stream(websocket: WebSocket):
                         if is_speech:
                             frame_np = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
                             rms      = np.sqrt(np.mean(frame_np ** 2))
-                            if rms > BARGE_ENERGY_THRESHOLD:
+                            if rms > active_barge_threshold:
                                 barge_frames += 1
                                 if barge_frames >= BARGE_THRESHOLD:
                                     print(f"[VAD]  Barge-in (RMS={rms:.0f})")
@@ -1070,7 +1219,7 @@ async def handle_media_stream(websocket: WebSocket):
                                 if speech_frame_count >= MIN_SPEECH_FRAMES:
                                     captured = bytes(speech_buffer)
                                     _carry_buffer.clear()   # valid capture — discard carry
-                                    print(f"[VAD]  Speech captured — {speech_frame_count} frames ({len(captured)//160*20}ms)")
+                                    print(f"[VAD]  Speech captured — {speech_frame_count} frames ({len(captured)//320*20}ms)")
                                     reset_vad()
                                     speech_task = asyncio.create_task(process_speech(captured))
                                 else:

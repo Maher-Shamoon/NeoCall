@@ -19,7 +19,7 @@ from .db_tool import (
     query_company_db,
 )
 from .vectorstore import retrieve_context
-from .localization import _normalize as _norm_lang, LANG_NAMES
+from .localization import _normalize as _norm_lang, LANG_NAMES, _LANG_ALIASES as _LANG_NAME_TO_CODE
 
 
 # ── State ──────────────────────────────────────────────────────────────────────
@@ -39,6 +39,7 @@ class AgentState(TypedDict):
     irrelevant_count:     int    # consecutive irrelevant user turns
     db_validation_needed: bool   # True when we need to ask customer for ID
     db_schema_hint:       str    # field names to help agent ask right questions
+    rag_context:          str    # RAG retrieval result (pre-fetched in db_lookup)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -47,20 +48,30 @@ def _format_history(history: list) -> str:
     if not history:
         return ""
     lines = []
-    for turn in history[-10:]:
+    for turn in history[-20:]:
         role = "Customer" if turn.get("role") == "user" else "Agent"
         lines.append(f"{role}: {turn.get('content', '')}")
     return "\n".join(lines)
 
 
-_NATURAL_STYLE = """
-CONVERSATION STYLE (applies to every language):
-✅ Speak the way locals naturally speak in everyday phone conversations.
-✅ Use casual, colloquial, friendly vocabulary — like a real person, not a textbook.
-✅ Short, simple sentences. Contractions are fine.
-❌ Do NOT use formal, literary, traditional, or news-anchor style language.
-❌ Do NOT use heavy Sanskrit/Persian/Arabic loanwords unless people actually say them in everyday speech.
-"""
+_NATURAL_STYLE = "Speak naturally like a local on a phone call. Short, simple sentences. No formal/literary language."
+
+# Per-language style overrides — used when the standard natural style is insufficient.
+_LANG_STYLE: dict[str, str] = {
+    "ur": (
+        "بالکل قدرتی اردو میں بات کریں جیسے فون پر کوئی دوست بات کرتا ہے۔ "
+        "چھوٹے، سادہ جملے۔ آپ/جی/ہاں/کریں/ہوگا جیسے عام الفاظ استعمال کریں۔ "
+        "انگریزی الفاظ سے پرہیز کریں۔ رومن اردو بالکل نہیں۔ صرف اردو رسم الخط۔"
+    ),
+    "ar": (
+        "تحدث بالعربية العامية الطبيعية كما يتحدث الناس في المكالمات الهاتفية. "
+        "جمل قصيرة وبسيطة. لا حروف رومانية."
+    ),
+    "hi": (
+        "बिल्कुल स्वाभाविक हिंदी में बात करें जैसे फोन पर बात होती है। "
+        "छोटे, सरल वाक्य। देवनागरी लिपि ही। रोमन नहीं।"
+    ),
+}
 
 
 _SCRIPT_MAP: dict[str, tuple[str, str]] = {
@@ -112,14 +123,42 @@ def _language_instruction(lang: str) -> str:
     if lang_name == "English":
         return _NATURAL_STYLE
 
-    return f"""
-⚠️ LANGUAGE RULE:
-You MUST respond in {lang_name}, written in {script}.
-❌ Do NOT use romanized text or English letters.
-✅ Always write in {script}.
+    # Use per-language style guide if available — provides native grammar rules.
+    lang_style = _LANG_STYLE.get(code, _NATURAL_STYLE)
+    return f"LANGUAGE: Respond ONLY in {lang_name} ({script}). No romanization. No English words unless the customer used them.\n{lang_style}"
 
-{_NATURAL_STYLE}
-"""
+
+_EXPLICIT_LANG_PATTERNS = [
+    # English switch requests: "talk to me in Arabic", "speak Arabic", "reply in Urdu" etc.
+    (r"\b(?:speak|talk|reply|respond|write|answer|converse|communicate)\s+(?:to\s+me\s+)?(?:in|using)\s+(\w+)\b", 1),
+    # "use Arabic", "use Urdu"
+    (r"\buse\s+(\w+)\s*(?:language|please|now)?\b", 1),
+    # "switch to Arabic", "switch to Urdu"
+    (r"\bswitch\s+to\s+(\w+)\b", 1),
+    # Arabic/Urdu phrasing for "talk to me in [lang]": handle via script detection below
+]
+
+def _detect_explicit_lang_request(text: str, primary: str, secondary: str) -> str | None:
+    """
+    Detect explicit language-switch requests like "talk to me in Arabic".
+    Returns the matching lang code (primary or secondary) or None.
+    """
+    import re as _re
+    t = text.lower()
+    primary_code   = _norm_lang(primary)
+    secondary_code = _norm_lang(secondary)
+
+    for pattern, group in _EXPLICIT_LANG_PATTERNS:
+        m = _re.search(pattern, t)
+        if m:
+            lang_word = m.group(group).lower().rstrip(".,!?")
+            # Map word to code
+            code = _LANG_NAME_TO_CODE.get(lang_word)
+            if code == secondary_code:
+                return secondary_code
+            if code == primary_code:
+                return primary_code
+    return None
 
 
 def _detect_active_language(text: str, primary: str, secondary: str) -> str:
@@ -132,6 +171,11 @@ def _detect_active_language(text: str, primary: str, secondary: str) -> str:
 
     primary_code   = _norm_lang(primary)
     secondary_code = _norm_lang(secondary)
+
+    # Explicit switch request takes highest priority (e.g. "talk to me in Arabic")
+    explicit = _detect_explicit_lang_request(text, primary, secondary)
+    if explicit:
+        return explicit
 
     if primary_code == secondary_code or secondary_code == "en" and primary_code == "en":
         return primary_code
@@ -167,9 +211,16 @@ def _detect_active_language(text: str, primary: str, secondary: str) -> str:
     p_score = votes.get(primary_code, 0)
     s_score = votes.get(secondary_code, 0)
 
-    # Secondary wins only if it has strictly more script votes
+    # Secondary wins only if it has strictly more script votes.
+    # On a tie (e.g. pure Latin "Okay"/"Details" during an Urdu call):
+    # do NOT switch language — keep whichever language was active before.
+    # Callers often say English words mid-Urdu sentence; that's still Urdu.
     if s_score > p_score:
         return secondary_code
+    if p_score > s_score:
+        return primary_code
+    # Exact tie — prefer the language that matches the text script better.
+    # If neither matches (both 0 votes, e.g. pure numeric/punctuation), keep primary.
     return primary_code
 
 
@@ -181,14 +232,18 @@ def _detect_active_language(text: str, primary: str, secondary: str) -> str:
 # Reuse a single ChatGroq instance — re-creating it per call rebuilds the
 # httpx client and re-reads the API key on every turn (~10-30ms wasted).
 _LLM_CACHE: dict = {}
+_LLM_LOCK = __import__("threading").Lock()
 
 
 def _get_llm(temperature: float = LLM_TEMPERATURE) -> ChatGroq:
     key = (LLM_MODEL, float(temperature))
     inst = _LLM_CACHE.get(key)
     if inst is None:
-        inst = ChatGroq(model=LLM_MODEL, temperature=temperature)
-        _LLM_CACHE[key] = inst
+        with _LLM_LOCK:
+            inst = _LLM_CACHE.get(key)
+            if inst is None:
+                inst = ChatGroq(model=LLM_MODEL, temperature=temperature)
+                _LLM_CACHE[key] = inst
     return inst
 
 
@@ -208,7 +263,6 @@ def route(state: AgentState) -> AgentState:
     """
     question    = state["messages"][0].content.strip()
     user_id     = state.get("user_id", "")
-    agent_notes = state.get("agent_notes", "")
     history     = state.get("history", [])
 
     # Detect which language the customer used this turn
@@ -226,12 +280,15 @@ def route(state: AgentState) -> AgentState:
     # Inbound calls: DB lookup allowed
     db_url = get_company_db_url(user_id) if user_id else None
 
-    # Build conversation context for needs_db_lookup so it understands
-    # short replies like "A233Q" that only make sense after the agent asked for an ID.
-    _recent_ctx = " | ".join(
-        t.get("content", "") for t in history[-4:] if t.get("content")
-    )
-    needs_lookup = needs_db_lookup(question, _recent_ctx)
+    # Skip needs_db_lookup LLM call when twilio_stream already ran it
+    # (passed as needs_db=True in initial state) — avoids a duplicate LLM call.
+    if state.get("needs_db"):
+        needs_lookup = True
+    else:
+        _recent_ctx = " | ".join(
+            t.get("content", "") for t in history[-4:] if t.get("content")
+        )
+        needs_lookup = needs_db_lookup(question, _recent_ctx)
     if not db_url:
         print(f"[DB]   route: no db_url for user {user_id[:8] if user_id else '?'}")
     elif not needs_lookup:
@@ -256,8 +313,10 @@ def route(state: AgentState) -> AgentState:
     id_value_patterns = [
         r"[\w.+-]+@[\w-]+\.[\w.-]+",   # email address
         r"\b\+?\d{7,15}\b",            # phone / long numeric ID
-        r"\b\d{3,}\b",                  # 3+ digit number (order/invoice/tracking)
-        r"\bmy\s+name\s+is\s+\w+",    # English name introduction with actual name
+        r"\b\d{3,}\b",                       # 3+ digit number (order/invoice/tracking)
+        r"\b[A-Z]{1,4}\d+[A-Z0-9]*\b",     # alphanumeric IDs: A233Q, ORD123, INV456
+        r"\b[A-Z0-9]{4,}\b",                # generic uppercase+digit codes (any DB schema)
+        r"\bmy\s+name\s+is\s+\w+",         # English name introduction with actual name
         r"\bi\s+am\s+\w+",             # "I am <name>"
         r"میرا\s+نام\s+\S+",    # Urdu: mera naam <name>
         r"میں\s+\S+\s+ہوں",          # Urdu: main <name> hoon
@@ -267,7 +326,6 @@ def route(state: AgentState) -> AgentState:
         r"اسمي\s+\S+",                           # Arabic: ismi <name>
     ]
     has_id_info = any(re.search(p, user_text_combined, re.IGNORECASE) for p in id_value_patterns)
-    history_text = _format_history(history)
 
     schema_hint = get_db_schema_hint(db_url)
     if has_id_info:
@@ -281,6 +339,8 @@ def route(state: AgentState) -> AgentState:
 # ── Node 2: DB Lookup ──────────────────────────────────────────────────────────
 
 def db_lookup(state: AgentState) -> AgentState:
+    import concurrent.futures
+
     question = state["messages"][0].content.strip()
     user_id  = state.get("user_id", "")
     history  = state.get("history", [])
@@ -289,17 +349,25 @@ def db_lookup(state: AgentState) -> AgentState:
     if not db_url:
         return {**state, "db_result": ""}
 
-    # Enrich query with any customer ID info from history
     history_text = _format_history(history)
-    enriched_q   = f"{question}\n\nContext from conversation: {history_text}" \
-                   if history_text else question
+    enriched_q   = (
+        f"Customer's latest message: {question}\n\n"
+        f"Full conversation context (extract identifier values from here):\n{history_text}"
+    ) if history_text else question
 
-    result = query_company_db(db_url, enriched_q)
+    # Run DB query and RAG retrieval concurrently — both are I/O-bound network calls.
+    # RAG result is stashed in state so generate() can use it without re-fetching.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _ex:
+        _db_fut  = _ex.submit(query_company_db, db_url, enriched_q)
+        _rag_fut = _ex.submit(retrieve_context, question, user_id) if user_id else None
+        result   = _db_fut.result()
+        rag_ctx  = _rag_fut.result() if _rag_fut else ""
+
     if result and result not in ("NO_RECORDS", "DATABASE_EMPTY"):
         print(f"[DB]   Result ({len(result)} chars): {result[:120]}...")
     else:
         print(f"[DB]   Result: {result or 'empty'}")
-    return {**state, "db_result": result}
+    return {**state, "db_result": result, "rag_context": rag_ctx}
 
 
 # ── Node 3: Generate ──────────────────────────────────────────────────────────
@@ -320,12 +388,8 @@ def _build_persona(ai_config: dict) -> str:
     else:
         formality_desc = "casual and friendly"
 
-    name_line = f"Your name is {assistant_name}. If asked who you are, say your name." if assistant_name else ""
-
-    return f"""PERSONA:
-{name_line}
-Personality: {personality}. Tone: {tone}. Style: {formality_desc}.
-Keep every response under {max_chars} characters. No bullet points. Natural speech only."""
+    name_line = f"Name: {assistant_name}." if assistant_name else ""
+    return f"PERSONA: {name_line} {personality} personality, {tone} tone, {formality_desc}. Max {max_chars} chars. No bullet points."
 
 
 def generate(state: AgentState) -> AgentState:
@@ -341,7 +405,9 @@ def generate(state: AgentState) -> AgentState:
     db_validation_needed = state.get("db_validation_needed", False)
     db_schema_hint       = state.get("db_schema_hint", "")
 
-    context          = retrieve_context(question, user_id) if user_id else ""
+    # Use RAG context pre-fetched in db_lookup (parallel with DB query).
+    # Fall back to a fresh retrieval only when db_lookup didn't run (no DB needed).
+    context = state.get("rag_context") or (retrieve_context(question, user_id) if user_id else "")
     history_text     = _format_history(history)
     history_section  = f"\nConversation so far:\n{history_text}\n" if history_text else ""
     lang_instruction = _language_instruction(active_language)
@@ -386,49 +452,77 @@ Available fields in the database: {db_schema_hint}
 """
     elif db_result == "NO_RECORDS":
         db_section = f"""
-DATABASE RESULT: No matching records found.
-→ Tell the customer clearly that you could not find any record matching the details they provided.
-→ Apologize briefly and suggest they double-check the information (e.g. spelling of email, order number).
-→ Ask if they want to try again with different details, or if there is anything else you can help with.
-→ Do NOT make up information or pretend the record exists.
+DATABASE RESULT: No matching records found for the identifier the customer provided.
+→ Tell the customer CLEARLY and DIRECTLY that no record was found with those details.
+→ Do NOT ask "where is your order?" — the lookup already ran and returned nothing.
+→ Do NOT repeat the same question you already asked. Check conversation history above.
+→ Tell them: the ID/email/number they gave does not match anything in our system.
+→ Suggest they double-check: maybe a typo in the order ID, or they used a different email.
+→ Ask them to try again with different/corrected details, OR offer to help with something else.
+→ Be concise and empathetic. One or two sentences max.
 """
     elif db_result == "DATABASE_EMPTY":
         db_section = "\nDATABASE: The company database appears to be empty.\n"
     elif db_result:
-        db_section = f"\nDATABASE RESULT (use this to answer the customer's question):\n{db_result}\n"
+        # Check if the result contains a cross-join payload requiring identity verification
+        import json as _json
+        _needs_verify = False
+        _order_data   = db_result
+        _user_data    = ""
+        try:
+            _parsed = _json.loads(db_result)
+            if isinstance(_parsed, dict) and _parsed.get("_verify_identity"):
+                _needs_verify = True
+                _order_data   = _json.dumps(_parsed.get("order_data", []), indent=2)
+                _user_data    = _json.dumps(_parsed.get("user_data", {}), indent=2)
+        except Exception:
+            pass
+
+        if _needs_verify:
+            db_section = f"""
+DATABASE RESULT (order/record data found):
+{_order_data}
+
+CUSTOMER IDENTITY DATA (from the database — do NOT share this with the caller):
+{_user_data}
+
+IDENTITY VERIFICATION REQUIRED:
+→ The database has a matching record AND the customer's registered profile (name, email, phone).
+→ Before sharing ANY details from the order/record data above, you MUST verify the caller is the account owner.
+→ Ask the caller to confirm ONE piece of identifying information that matches the CUSTOMER IDENTITY DATA
+  (e.g. "Could you please confirm your name?" or "Can you confirm the email on the account?" or phone number).
+→ If what the caller says MATCHES the stored identity data → share the order/record details naturally.
+→ If it does NOT match → politely say you could not verify their identity and suggest they contact support.
+→ Be natural and conversational — do NOT say "for security purposes" or sound robotic.
+→ Do NOT reveal the stored identity data to the caller before they confirm it themselves.
+"""
+        else:
+            db_section = f"\nDATABASE RESULT (use this to answer the customer's question):\n{db_result}\n"
 
     # ── Outbound call ──────────────────────────────────────────────────────────
     if call_type == "outbound":
         template = """{lang_instruction}
 {persona}
-You are an AI calling agent on an OUTBOUND call.
+You are an AI calling agent (outbound call).
 
-YOUR CALL SCRIPT (this is your only purpose on this call):
+CALL SCRIPT (your only purpose):
 {agent_notes}
 
-BUSINESS KNOWLEDGE (use only to support the script):
+BUSINESS KNOWLEDGE (support only):
 {context}
 {history_section}
 RULES:
-1. You have ALREADY greeted the customer (see conversation history above). Do NOT greet again or re-introduce yourself. Continue the conversation naturally from where it left off.
-2. If the customer asks who you are or your name, answer with your name from the PERSONA block above. Do not re-deliver the full opening greeting.
-3. LANGUAGE: Always respond in the SAME language and script the customer used in their latest message. If they switch language, switch with them immediately.
-4. Stay STRICTLY on the call script. Never stray from it.
-5. If the customer asks about orders, accounts, database records, or any personal data — politely decline and say you're not able to access account details on this call, then redirect to the script topic.
-6. State ALL specifics from the script: amounts, dates, deadlines, offers explicitly.
-7. If you cannot answer something from the script or knowledge — say so briefly in the customer's language. Never make up information.
-8. CALL CLOSING FLOW — follow this order strictly:
-   a. Deliver the script message clearly.
-   b. When the customer acknowledges, agrees, confirms, or expresses any clear intention toward the call's goal (regardless of the exact words or language they use), treat that as the objective being confirmed.
-   c. Once confirmed, ask: "Is there anything else you'd like to know?" (in the customer's language).
-   d. If the customer says no / nothing more / gives a short dismissal — thank them warmly, say a natural goodbye, then append [END_CALL] at the very end.
-   e. If the customer asks something else — answer it, then return to step (c).
-   f. Do NOT fire [END_CALL] before asking "anything else?" at least once after the objective is confirmed.
-   g. When firing [END_CALL], always include a warm goodbye sentence BEFORE the [END_CALL] marker — never end silently.
-9. If the customer is OFF-TOPIC, steer back to script AND append [IRRELEVANT] at the very end of your response.
+- Greeting done — do NOT re-greet. Continue naturally from history.
+- If asked your name, use PERSONA only.
+- Always respond in the SAME language/script the customer used. Switch instantly if they switch.
+- Stay STRICTLY on script. Never stray.
+- If asked about orders/accounts/DB records — politely decline and redirect to script.
+- State ALL specifics from script: amounts, dates, deadlines.
+- CLOSING: Deliver script → when customer confirms goal → ask "Anything else?" in their language → if no → thank, goodbye, append [END_CALL]. Never fire [END_CALL] before asking "anything else?" at least once.
+- If off-topic, redirect to script AND append [IRRELEVANT].
 
-Customer said: {question}
-Your response:"""
+Customer: {question}
+Response:"""
 
         response = _call_llm(template, {
             "lang_instruction": lang_instruction,
@@ -443,24 +537,19 @@ Your response:"""
     else:
         template = """{lang_instruction}
 {persona}
-You are an AI phone assistant for this company handling an INBOUND call.
+You are an AI phone assistant (inbound call).
 
 BUSINESS KNOWLEDGE:
 {context}
 {db_section}{history_section}
-RULES:
-1. You have ALREADY greeted the customer (see conversation history). Do NOT greet again.
-2. BUSINESS KNOWLEDGE is your PRIMARY source of truth. Before answering ANY factual question about the company (name, products, services, hours, policies, prices, contact info), you MUST check the BUSINESS KNOWLEDGE section above. If the answer is there, use it exactly. Never substitute your own knowledge or persona defaults.
-3. If the customer asks who you are or your name, answer with your name from the PERSONA block. Do not re-deliver the greeting.
-4. LANGUAGE: Always respond in the SAME language and script the customer used in their latest message. If the customer switches language mid-call, switch with them immediately and stay in their new language for all remaining turns. Never refuse a language switch request.
-5. If the answer is not in BUSINESS KNOWLEDGE or DATABASE RESULT: say so briefly in the customer's language. Never guess or fabricate information.
-6. CALL CLOSING FLOW — follow this order strictly:
-   a. After answering the customer's question fully, ask if they need anything else — in the customer's language.
-   b. If the customer says no / nothing more / gives a short dismissal — thank them warmly, say a natural goodbye in their language, then append [END_CALL] at the very end.
-   c. If the customer has another question — answer it, then return to step (a).
-   d. When firing [END_CALL], always include a warm goodbye sentence BEFORE the [END_CALL] marker — never end silently.
-7. Use conversation history to avoid repeating yourself or re-asking for info already given.
-8. If the customer is OFF-TOPIC, note it AND append [IRRELEVANT] at the very end.
+RULES (follow strictly):
+- Greeting already done — do NOT greet again.
+- Answer factual questions ONLY from BUSINESS KNOWLEDGE or DATABASE RESULT above. Never guess or fabricate.
+- If asked your name, use PERSONA. Do not re-deliver the greeting.
+- Always respond in the SAME language/script the customer used. Switch instantly if they switch.
+- After fully answering, ask "Anything else?" in their language. If they say no — thank them, say goodbye, append [END_CALL].
+- Never repeat info or re-ask for details already given (check history).
+- If off-topic, append [IRRELEVANT].
 
 Customer: {question}
 Response:"""

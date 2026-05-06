@@ -28,7 +28,8 @@ from app.core.config import settings
 from app.core.database import mongodb
 from app.services.model_manager import model_manager
 from app.websocket.twilio_stream import handle_media_stream
-from app.api import calls, agent, metrics, live
+from app.api import calls, agent, metrics, live, status as status_api
+from app.api.status import set_started_at, broadcast_shutdown
 
 
 
@@ -94,11 +95,11 @@ async def lifespan(app: FastAPI):
     print(f"[ OK ]  CFG | Business configs loaded ({_fmt(_time.monotonic()-t0)})")
 
     # Pre-warm voice clones for every user that has an audioFileUrl.
+    # Fallback chain per user: ElevenLabs IVC → LMNT clone → EL default voice.
     # Uses the already-loaded _config_store — no extra Mongo round-trip.
     async def _prewarm_voice_clones():
         try:
             from brain.db_tool import _config_store, _config_lock
-            from brain.tts import _get_or_create_cloned_voice
             with _config_lock:
                 entries = [(uid, cfg["audio_url"])
                            for uid, cfg in _config_store.items()
@@ -106,13 +107,48 @@ async def lifespan(app: FastAPI):
             if not entries:
                 print("[ OK ]  TTS | No voice clones configured — skipping pre-warm")
                 return
-            print(f"[LOAD]  TTS | Pre-warming {len(entries)} voice clone(s)...")
-            tasks = [asyncio.to_thread(_get_or_create_cloned_voice, uid, url)
-                     for uid, url in entries]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            ok  = sum(1 for r in results if isinstance(r, str) and r)
-            err = sum(1 for r in results if not isinstance(r, str) or not r)
-            print(f"[ OK ]  TTS | Voice clones ready: {ok} cloned, {err} skipped/failed")
+            print(f"[LOAD]  TTS | Pre-warming {len(entries)} voice clone(s) (EL → LMNT fallback)...")
+
+            async def _warm_one(uid: str, url: str):
+                """Try EL IVC, fall back to LMNT, log outcome."""
+                # ── Try ElevenLabs IVC ─────────────────────────────────────────
+                try:
+                    from brain.tts import _get_or_create_cloned_voice
+                    vid = await asyncio.to_thread(_get_or_create_cloned_voice, uid, url)
+                    if vid:
+                        return ("el", uid, vid)
+                except Exception as e:
+                    print(f"[WARN]  TTS | EL pre-warm error for {uid[:8]}: {e}")
+
+                # ── EL failed — check if plan-blocked, try LMNT ────────────────
+                try:
+                    from brain.tts import _voice_clone_cache, _CLONE_PLAN_ERROR
+                    el_blocked = _voice_clone_cache.get(uid) == _CLONE_PLAN_ERROR
+                except Exception:
+                    el_blocked = False
+
+                if el_blocked:
+                    print(f"[WARN]  TTS | EL plan blocks IVC for {uid[:8]} — trying LMNT...")
+                    try:
+                        from brain.tts_lmnt import get_or_create_lmnt_voice
+                        vid = await asyncio.to_thread(get_or_create_lmnt_voice, uid, url)
+                        if vid:
+                            return ("lmnt", uid, vid)
+                    except Exception as e:
+                        print(f"[WARN]  TTS | LMNT pre-warm error for {uid[:8]}: {e}")
+
+                return ("none", uid, None)
+
+            results = await asyncio.gather(
+                *[_warm_one(uid, url) for uid, url in entries],
+                return_exceptions=True,
+            )
+
+            el_ok   = sum(1 for r in results if isinstance(r, tuple) and r[0] == "el")
+            lmnt_ok = sum(1 for r in results if isinstance(r, tuple) and r[0] == "lmnt")
+            failed  = sum(1 for r in results if not isinstance(r, tuple) or r[0] == "none")
+            print(f"[ OK ]  TTS | Clone pre-warm done: "
+                  f"{el_ok} ElevenLabs, {lmnt_ok} LMNT, {failed} using default voice")
         except Exception as e:
             print(f"[WARN]  TTS | Voice clone pre-warm error: {e}")
 
@@ -124,6 +160,10 @@ async def lifespan(app: FastAPI):
     from brain.outbound_campaign import start_campaign_poller
     start_campaign_poller(loop)
     print("[ OK ]  OBD | Outbound campaign poller started")
+
+    # ── STEP 6: Mark server as online ─────────────────────────────────────────
+    from datetime import datetime, timezone as _tz
+    set_started_at(datetime.now(_tz.utc).isoformat())
 
     print("=" * 60)
     print(f"  READY — total startup: {_fmt(_time.monotonic()-t_total)}")
@@ -137,6 +177,13 @@ async def lifespan(app: FastAPI):
     finally:
         # ── Shutdown ──────────────────────────────────────────────────────────
         print("\n[STOP]  SYS | Shutting down...")
+        # Notify all SSE clients immediately so the frontend flips to offline
+        # before the TCP connection drops.
+        try:
+            await broadcast_shutdown()
+            await asyncio.sleep(0.3)   # give SSE frames time to flush
+        except Exception:
+            pass
 
         # Stop all running outbound campaigns and cancel their asyncio tasks
         # BEFORE disconnecting MongoDB — campaigns need DB to write final status.
@@ -183,6 +230,7 @@ app.include_router(calls.router)
 app.include_router(agent.router)
 app.include_router(metrics.router)
 app.include_router(live.router)
+app.include_router(status_api.router)
 
 
 # ── Inbound calls ──────────────────────────────────────────────────────────────
@@ -285,12 +333,21 @@ _inbound_sem = asyncio.Semaphore(settings.INBOUND_MAX_CONCURRENT)
 
 @app.websocket("/media")
 async def media_stream(websocket: WebSocket):
-    if not _inbound_sem.locked() or _inbound_sem._value > 0:
-        async with _inbound_sem:
-            await handle_media_stream(websocket)
-    else:
+    # Try to acquire the semaphore without blocking.
+    # asyncio.Semaphore has no non-blocking acquire(), so we attempt with a
+    # near-zero timeout. If the semaphore is full, reject immediately.
+    try:
+        acquired = await asyncio.wait_for(_inbound_sem.acquire(), timeout=0.001)
+    except asyncio.TimeoutError:
+        acquired = False
+    if not acquired:
         await websocket.accept()
         await websocket.close(code=1013)  # 1013 = Try Again Later
+        return
+    try:
+        await handle_media_stream(websocket)
+    finally:
+        _inbound_sem.release()
 
 
 

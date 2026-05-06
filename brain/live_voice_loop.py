@@ -59,6 +59,8 @@ def ask_brain(
     secondary_language: str  = "en",
     call_type:          str  = "inbound",
     ai_config:          dict = None,
+    rag_context:        str  = "",
+    db_needed:          bool = False,
 ) -> str:
     """
     Invokes the LangGraph pipeline:
@@ -76,13 +78,14 @@ def ask_brain(
         "ai_config":          ai_config or {},
         "history":            history or [],
         "db_result":          "",
-        "needs_db":           False,
+        "needs_db":           db_needed,
         "primary_language":   primary_language,
         "secondary_language": secondary_language,
         "active_language":    primary_language,  # route node will update
         "irrelevant_count":   irrelevant_count,
         "db_validation_needed": False,
         "db_schema_hint":     "",
+        "rag_context":        rag_context or "",
     })
     return result["messages"][-1].content
 

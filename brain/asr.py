@@ -1,10 +1,10 @@
 # brain/asr.py
 """
 ASR: Deepgram nova-2 / nova-3 (batch / pre-recorded endpoint)
+- SDK: deepgram-sdk v7 (Fern-generated client)
 - Model selected automatically per language:
     nova-3: languages not supported by nova-2 (Urdu, Bengali, Tamil, etc.)
     nova-2: all other supported languages (English, Hindi, Arabic, French, etc.)
-- SDK: deepgram-sdk v7+
 - Stateless HTTP — thread-safe for concurrent calls, no pool needed
 """
 
@@ -25,12 +25,16 @@ def _env(key: str, default: str = "") -> str:
     return raw.split("#")[0].strip()
 
 
-TWILIO_SR  = 8_000
+TWILIO_SR = 8_000
 TARGET_SR  = 16_000   # Deepgram works best at 16 kHz
 
-# Languages supported ONLY by nova-3 (nova-2 returns 400 for these)
+# Languages that require nova-3 (nova-2 returns 400 "no such model/language/tier" for these).
+# Arabic (ar) is listed as nova-2 capable in Deepgram docs but the paid nova-2 tier is
+# required — on free/basic plans Deepgram returns 400 and recommends nova-3 instead.
+# Using nova-3 for ar is safe: nova-3 supports Arabic and is our current plan's tier.
 # Source: https://developers.deepgram.com/docs/models-languages-overview
 _NOVA3_ONLY_LANGS = frozenset({
+    "ar",   # Arabic  — nova-2 requires paid tier; nova-3 works on all plans
     "ur",   # Urdu
     "bn",   # Bengali
     "gu",   # Gujarati
@@ -49,14 +53,16 @@ _NOVA3_ONLY_LANGS = frozenset({
     "fa",   # Persian / Farsi
 })
 
-# All languages valid for Deepgram (nova-2 + nova-3 combined)
+# All languages valid for Deepgram (nova-2 + nova-3 combined).
+# Note: ar is routed to nova-3 (see _NOVA3_ONLY_LANGS) even though Deepgram lists it
+# under nova-2 — nova-2+ar requires a paid tier; nova-3 works on all plans.
 _DG_LANG_CODES = frozenset({
-    # nova-2 languages
-    "ar", "bg", "ca", "zh", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+    # nova-2 languages (standard tier)
+    "bg", "ca", "zh", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
     "el", "hi", "hu", "id", "it", "ja", "ko", "lv", "lt", "ms", "no",
     "pl", "pt", "ro", "ru", "sk", "es", "sv", "th", "tr", "uk", "vi",
-    # nova-3 additions
-    "ur", "bn", "gu", "mr", "ta", "te", "kn", "tl",
+    # nova-3 only (includes ar which technically exists in nova-2 but needs paid tier)
+    "ar", "ur", "bn", "gu", "mr", "ta", "te", "kn", "tl",
     "bs", "hr", "sr", "sl", "mk", "be", "he", "fa",
 })
 
@@ -113,8 +119,8 @@ def _to_wav_bytes(audio_f32: np.ndarray, sr: int) -> bytes:
     return buf.getvalue()
 
 
-_warmup_done   = False
-_dg_client     = None   # reused across calls — avoids rebuilding httpx client per request
+_warmup_done = False
+_dg_client   = None   # reused across calls — avoids rebuilding httpx client per request
 
 
 def _get_dg_client():
@@ -148,7 +154,7 @@ def transcribe_audio(
     is_mulaw: bool = False,
 ) -> str:
     """
-    Transcribe audio using Deepgram nova-2.
+    Transcribe audio using Deepgram nova-2 / nova-3 (SDK v7).
 
     Accepts:
       - np.ndarray float32   (twilio_stream.py passes this after ulaw2lin)
@@ -181,6 +187,8 @@ def transcribe_audio(
     wav_bytes  = _to_wav_bytes(audio_f32, TARGET_SR)
 
     # ── Deepgram v7 batch transcription ───────────────────────────────────────
+    # SDK v7 uses keyword-only args directly on transcribe_file() —
+    # no PrerecordedOptions wrapper (that was the v2/v3 SDK pattern).
     try:
         client = _get_dg_client()
         lang   = _normalize_language(language)
@@ -189,21 +197,25 @@ def transcribe_audio(
         response = client.listen.v1.media.transcribe_file(
             request=wav_bytes,
             model=model,
-            smart_format=True,
             punctuate=True,
-            language=lang,        # None → Deepgram auto-detects
+            # smart_format intentionally OFF — it enables keyword-summary mode
+            # on short utterances and returns truncated output like
+            # "Business timing here." instead of the full transcript.
+            smart_format=False,
+            language=lang,   # None → Deepgram auto-detects
         )
 
-        results = response.results
+        # v7 response structure: response.results.channels[0].alternatives[0].transcript
+        results = getattr(response, "results", None)
         if not results:
             return ""
-        channels = results.channels
+        channels = getattr(results, "channels", None)
         if not channels:
             return ""
-        alts = channels[0].alternatives
+        alts = getattr(channels[0], "alternatives", None)
         if not alts:
             return ""
-        return (alts[0].transcript or "").strip()
+        return (getattr(alts[0], "transcript", "") or "").strip()
 
     except Exception as e:
         log.error("Deepgram transcription failed: %s", e)

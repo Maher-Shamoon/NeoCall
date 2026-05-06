@@ -1,156 +1,49 @@
-# # requirements.txt
-
-# # =========================
-# # Environment & Utilities
-# # =========================
-# python-dotenv
-# ipython
-# ipykernel
-# requests
-# beautifulsoup4
-# pydub
-# sounddevice
-
-# # =========================
-# # LLM / RAG / LangChain ecosystem
-# # =========================
-# langchain
-# langchain-core
-# langchain-community
-# langchain-text-splitters
-# langchain-openai
-# langchain-groq
-# langchain-huggingface
-# langgraph
-
-# # =========================
-# # Vector search / embeddings
-# # =========================
-# faiss-cpu
-# sentence-transformers
-# transformers
-# torch
-# torchvision
-# torchaudio
-
-# # =========================
-# # PDF processing
-# # =========================
-# pypdf
-
-# # =========================
-# # ASR (speech-to-text)
-# # =========================
-# faster-whisper
-
-# # =========================
-# # TTS (text-to-speech)
-# # =========================
-# # Orpheus will run via Ollama CLI, no Python package needed
-# # pydub + sounddevice for streaming audio output
-
-# # =========================
-# # Text correction / fuzzy matching
-# # =========================
-# pyspellchecker
-# rapidfuzz
-
-# numpy 
-# scipy
-# ollama 
-# snac
-# soundfile
-# coqui-tts
-# fastapi 
-# uvicorn 
-# websockets 
-# twilio
-# webrtcvad
-# motor
+# ==============================================================================
+# NeoCall AI — Python Dependencies
+# Last updated: May 2026
+#
+# Install with:
+#   pip install -r requirements.txt
+#
+# Notes:
+#   - torch must be installed with CUDA support manually if GPU is needed:
+#       pip install torch==2.5.1+cu121 torchaudio==2.5.1+cu121 --index-url https://download.pytorch.org/whl/cu121
+#   - webrtcvad may need Microsoft C++ Build Tools on Windows
+#   - lmnt SDK: pip install lmnt
+# ==============================================================================
 
 
-
-
-# # NeoCall AI — Python dependencies
-
-# # Web framework
-# fastapi
-# uvicorn
-# python-multipart
-
-# # Twilio
-# twilio
-
-# # Audio processing
-# numpy
-# webrtcvad
-
-# # ML / ASR
-# torch
-# faster-whisper
-
-# # TTS
-# TTS
-
-# # Environment
-# python-dotenv
-
-
-
-# python-multipart
-
-# # Database (optional — needed for real Postgres)
-# # sqlalchemy[asyncio]>=2.0.0
-# # asyncpg>=0.29.0
-
-
-
-
-# pymongo
-# dotenv
-
-# # if businesses use SQL Database
-# sqlalchemy
-# psycopg2-binary
-# pymysql
-
-
-# # pip install kokoro-onnx faster-whisper soundfile scipy
-# # Download Kokoro model files once:
-# # kokoro-v1.0.onnx and voices-v1.0.bin from:
-# # https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files
-# kokoro-onnx
-# faster-whisper
-# soundfile 
-# scipy
-
-
-# # git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git
-# # cd CosyVoice
-# # pip install -r requirements.txt
-# # python -c "from huggingface_hub import snapshot_download; snapshot_download('FunAudioLLM/CosyVoice2-0.5B', # local_dir='pretrained_models/CosyVoice2-0.5B')"
-
-
-
-
-
-# requirements.txt — NeoCall AI
-# Generated: April 2026
-
-# ── Web framework ─────────────────────────────────────────────────────────────
+# ── Web framework ──────────────────────────────────────────────────────────────
 fastapi
 uvicorn
 python-multipart
+starlette
 
-# ── Twilio ────────────────────────────────────────────────────────────────────
+
+# ── Twilio (telephony) ────────────────────────────────────────────────────────
 twilio
 
-# ── Database ──────────────────────────────────────────────────────────────────
+
+# ── WebSocket / real-time ─────────────────────────────────────────────────────
+websockets
+
+
+# ── Database — MongoDB ────────────────────────────────────────────────────────
 pymongo
 motor
+
+
+# ── Database — SQL (optional, only needed if a business uses SQL companyDatabaseUrl)
+sqlalchemy
+psycopg2-binary
+pymysql
+
+
+# ── Environment & config ──────────────────────────────────────────────────────
 python-dotenv
 
-# ── LangChain / LLM / RAG ─────────────────────────────────────────────────────
+
+# ── LLM / LangChain / LangGraph ──────────────────────────────────────────────
 langchain
 langchain-core
 langchain-community
@@ -158,41 +51,84 @@ langchain-text-splitters
 langchain-groq
 langchain-huggingface
 langgraph
+langsmith
+groq
 
-# ── Vector search / embeddings ────────────────────────────────────────────────
+
+# ── Vector search / embeddings (RAG) ─────────────────────────────────────────
 faiss-cpu
 sentence-transformers
 transformers
+huggingface_hub
 
-# ── ML / compute ─────────────────────────────────────────────────────────────
+
+# ── ML / compute ──────────────────────────────────────────────────────────────
+# torch + torchaudio: install manually with CUDA if GPU available (see header)
 torch
+torchaudio
 numpy
 scipy
+scikit-learn
 
-# ── ASR ──────────────────────────────────────────────────────────────────────
+
+# ── ASR — Deepgram ───────────────────────────────────────────────────────────
 deepgram-sdk
 
-# ── TTS ──────────────────────────────────────────────────────────────────────
+
+# ── TTS — ElevenLabs ─────────────────────────────────────────────────────────
 elevenlabs
-sounddevice
-soxr
+
+
+# ── TTS — LMNT (voice clone fallback when ElevenLabs IVC unavailable) ────────
+lmnt
+
 
 # ── Audio processing ──────────────────────────────────────────────────────────
 webrtcvad
-requests
+soundfile
+sounddevice
+soxr
+pyaudio
 
-# ── Optional: SQL company databases ──────────────────────────────────────────
-sqlalchemy
-psycopg2-binary
-pymysql
+
+# ── HTTP client (audio URL downloads, API calls) ─────────────────────────────
+requests
+httpx
+
+
+# ── Data handling ─────────────────────────────────────────────────────────────
+pyarrow
+pandas
+
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
-python-multipart
+pydantic
+pydantic-settings
+tqdm
+typing_extensions
 
 
-# Removed: ipython, ipykernel, beautifulsoup4, pypdf, pyspellchecker, rapidfuzz, ollama, snac, langchain-openai, torchvision, torchaudio, coqui-tts (replaced by kokoro-onnx), TTS (same), websockets (fastapi handles this), dotenv (wrong package name — correct is python-dotenv).
-
-
-# conda install -y -c conda-forge pynini==2.1.5
-# pip install openai-whisper
-# pip install torchaudio
+# ==============================================================================
+# REMOVED from previous requirements.txt (no longer used in the codebase):
+# ------------------------------------------------------------------------------
+# faster-whisper        → replaced by Deepgram nova-2/3 ASR
+# coqui-tts / TTS       → replaced by ElevenLabs + LMNT
+# kokoro-onnx           → replaced by ElevenLabs + LMNT
+# openai-whisper        → replaced by Deepgram
+# openai                → not used (langchain-openai also removed)
+# langchain-openai      → not used; using langchain-groq
+# ollama / snac         → Orpheus TTS experiment, not in active pipeline
+# ipython / ipykernel   → dev/notebook tools, not runtime dependencies
+# beautifulsoup4        → not used in current pipeline
+# pypdf                 → not used in current pipeline
+# pyspellchecker        → not used in current pipeline
+# rapidfuzz             → not used in current pipeline
+# pydub                 → replaced by audioop (stdlib) + soundfile
+# diffusers             → not used
+# torchvision           → not used
+# tensorboard           → not used at runtime
+# lightning             → not used
+# conformer             → not used
+# modelscope            → not used
+# torchaudio            → only needed if torch CUDA build requires it (kept above)
+# ==============================================================================
