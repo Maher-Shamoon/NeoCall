@@ -46,6 +46,19 @@ flowchart LR
 | Retrieval | FAISS, `multilingual-e5-small` |
 | Storage | MongoDB |
 
+## Design decisions
+
+| Decision | Why |
+|---|---|
+| **Database and RAG lookups run in parallel** | Both wait on the network, so running them together shortens the silence on the call |
+| **Asks for an identifier before querying** | The agent requests an order number, email or name first, instead of guessing which customer is calling |
+| **Separate FAISS index per business** | Each tenant's documents stay in their own index, so answers come only from that business's knowledge |
+| **Relevance threshold on retrieval** | Weak matches are dropped instead of being passed to the LLM as context |
+| **Speech model chosen by language** | Deepgram nova-3 covers languages that nova-2 does not, such as Urdu |
+| **Voice cloning never blocks a call** | The LMNT fallback clone trains in the background while calls use a default voice |
+| **Barge-in threshold per voice engine** | The engines differ in loudness, and a shared threshold caused false interruptions |
+| **Call capacity limit** | New calls are turned away at capacity, which protects the quality of calls in progress |
+
 ## Getting started
 
 Requires Python 3.12, a MongoDB database, and accounts for Twilio, Deepgram, ElevenLabs and Groq.
